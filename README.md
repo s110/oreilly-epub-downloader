@@ -27,7 +27,7 @@ pip install -e .
 2. Open Developer Tools (Cmd+Option+I)
 3. Go to Console and run:
    ```javascript
-   JSON.stringify(Object.fromEntries(document.cookie.split('; ').map(c => c.split('='))))
+   JSON.stringify(Object.fromEntries(document.cookie.split('; ').map(c => [c.slice(0, c.indexOf('=')), c.slice(c.indexOf('=') + 1)])))
    ```
 4. Save the output to `cookies.json`
 
