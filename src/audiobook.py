@@ -21,6 +21,7 @@ import os
 import re
 import tempfile
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
@@ -168,10 +169,18 @@ class AudiobookFetcher:
                     entry = clip.get("kaltura_entry_id")
                     if not entry:
                         raise DownloadError(f"{chapter.title}: the clip has no Kaltura entry")
-                    self._download_entry(entry, work_id, ref, chapter.title, track)
+                    self._download_entry(
+                        entry,
+                        work_id,
+                        ref,
+                        chapter.title,
+                        track,
+                        # A chapter can be an hour long: move the bar within it.
+                        lambda done, i=i: progress.update(task, completed=i + done),
+                    )
                     chapter.samples = track.samples - chapter.first_sample
                     chapters.append(chapter)
-                    progress.advance(task)
+                    progress.update(task, completed=i + 1)
         except BaseException:
             track.file.close()
             raise
@@ -318,9 +327,18 @@ class AudiobookFetcher:
         raise AssertionError("unreachable")
 
     def _download_entry(
-        self, entry: str, work_id: str, ref: str, title: str, track: AudioTrack
+        self,
+        entry: str,
+        work_id: str,
+        ref: str,
+        title: str,
+        track: AudioTrack,
+        on_progress: Callable[[float], None],
     ) -> None:
-        """Append the AAC frames of one Kaltura entry to the book's track."""
+        """Append the AAC frames of one Kaltura entry to the book's track.
+
+        `on_progress` gets the fraction of the entry downloaded so far.
+        """
         flavors = self._flavors(entry)
         ks = self._session()
         page = f"{SITE}videos/-/{work_id}/{ref}/"
@@ -346,11 +364,12 @@ class AudiobookFetcher:
         segments = parse_media(text, base)
 
         reader = AdtsReader()
-        for segment in segments:
+        for number, segment in enumerate(segments, 1):
             data = self._media(segment.url, f"{title}: segment {_short(segment.url)}").content
             for frame in reader.feed(aac_elementary_stream(data)):
                 track.file.write(frame)
                 track.sizes.append(len(frame))
+            on_progress(number / len(segments))
         left = reader.finish()
         if left:
             console.print(
