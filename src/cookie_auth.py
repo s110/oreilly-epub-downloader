@@ -18,7 +18,7 @@ class Session:
 
 def load_cookies(cookie_file: Path) -> Session:
     """Load session from a JSON cookie file."""
-    data = json.loads(cookie_file.read_text())
+    data = json.loads(cookie_file.read_text(encoding="utf-8-sig"))
 
     if isinstance(data, dict):
         cookies = data
@@ -27,7 +27,14 @@ def load_cookies(cookie_file: Path) -> Session:
     else:
         raise ValueError("Invalid cookie file format")
 
-    if "orm-jwt" not in cookies:
+    # A line break comes along when a value is pasted. httpx would refuse the
+    # header with an error that shows every cookie.
+    cookies = {name: str(value).strip() for name, value in cookies.items() if value is not None}
+    for name, value in cookies.items():
+        if not f"{name}{value}".isprintable():
+            raise ValueError(f"The cookie {name!r} has a line break or control character in it")
+
+    if not cookies.get("orm-jwt"):
         raise ValueError("Missing orm-jwt cookie - are you logged into O'Reilly?")
 
     return Session(cookies=cookies)

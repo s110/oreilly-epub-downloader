@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -32,20 +32,27 @@ console = Console()
 
 # OREILLY_DL_BASE_URL points the client at another server (the E2E suite runs
 # it against a local fake of the API). Unset in normal use.
+PUBLIC_SITE = "https://learning.oreilly.com/"
 SITE = os.environ.get("OREILLY_DL_BASE_URL", "").rstrip("/") + "/"
 if SITE == "/":
-    SITE = "https://learning.oreilly.com/"
+    SITE = PUBLIC_SITE
 API_BASE = f"{SITE}api/v2/"
 OREILLY_HOSTS = {"learning.oreilly.com", "www.oreilly.com", "oreilly.com", urlsplit(SITE).netloc}
 SITE_HOST = (urlsplit(SITE).hostname or "").lower()
+SITE_SCHEME = urlsplit(SITE).scheme.lower()
 
 
-def _sends_cookies(host: str) -> bool:
+def _sends_cookies(url: httpx.URL) -> bool:
     """The session cookies go to oreilly.com, its subdomains and the host of
     OREILLY_DL_BASE_URL only; never to another host, even when a URL from the
-    API (a cover, a redirect) points there."""
-    host = host.lower()
-    return host == SITE_HOST or host == "oreilly.com" or host.endswith(".oreilly.com")
+    API (a cover, a redirect) points there. Nor in the clear: an http:// URL
+    gets them once it redirects to https://, unless OREILLY_DL_BASE_URL itself
+    is http://."""
+    host = url.host.lower()
+    if host == SITE_HOST:
+        return url.scheme in ("https", SITE_SCHEME)
+    return url.scheme == "https" and (host == "oreilly.com" or host.endswith(".oreilly.com"))
+
 
 # Files of the original EPUB that are not copied as assets: chapters are fetched
 # through the chapters API and the package/NCX files are regenerated on write.
@@ -107,17 +114,22 @@ def _book_urn(book_id: str) -> str:
 
 def _item_path(item: dict) -> str:
     """Path of a chapter/TOC item inside the original EPUB (e.g. "ch01.html")."""
-    reference_id = item.get("reference_id", "")
+    reference_id = item.get("reference_id") or ""
     if "-/" in reference_id:
         return reference_id.split("-/", 1)[1]
-    ourn = item.get("ourn", "")
+    ourn = item.get("ourn") or ""
     if ":chapter:" in ourn:
         return ourn.split(":chapter:", 1)[1]
-    return item.get("full_path", "")
+    return item.get("full_path") or ""
+
+
+# Characters XML does not allow, not even escaped. One in a title would make
+# ebooklib fail on the whole book; one in a page, an EPUB that readers reject.
+NOT_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
 def _collapse(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+", " ", NOT_XML.sub("", text)).strip()
 
 
 # Elements whose boundaries separate words even when the markup has no
@@ -148,7 +160,8 @@ def _html_to_text(html: str) -> str:
     if not html:
         return ""
     soup = BeautifulSoup(html, "lxml")
-    blocks = soup.find_all(["p", "li"])
+    # Outermost blocks only: the text of "<li><p>x</p></li>" counts once.
+    blocks = [b for b in soup.find_all(["p", "li"]) if not b.find_parent(["p", "li"])]
     paragraphs = [_inline_text(b) for b in blocks] or [_inline_text(soup)]
     return "\n\n".join(p for p in paragraphs if p)
 
@@ -203,6 +216,15 @@ def _font_faces(fonts: list[Asset], css_path: str) -> str:
 REF_ATTRS = ("src", "href", "poster", "xlink:href", "data")
 
 
+def _split_ref(ref: str) -> SplitResult | None:
+    """urlsplit(), or None for what is not a URL: technical books link to
+    placeholders such as "http://[your-domain]/", which urlsplit() rejects."""
+    try:
+        return urlsplit(ref)
+    except ValueError:
+        return None
+
+
 def _is_relative_ref(ref: str) -> bool:
     """True for a path relative to the document ("../images/a.png#x")."""
     return bool(
@@ -229,7 +251,7 @@ class OreillyClient:
             # Runs for every request, redirect hops included. It replaces any
             # header built from Set-Cookie responses, so the session is always
             # the cookies.json one, as a single header.
-            if _sends_cookies(request.url.host):
+            if _sends_cookies(request.url):
                 request.headers["Cookie"] = cookie_header
             else:
                 request.headers.pop("Cookie", None)
@@ -264,10 +286,10 @@ class OreillyClient:
             f"{sum(1 for _ in _walk(toc))} table-of-contents entries"
         )
 
-        assets = self._fetch_assets(book_id, chapters)
+        assets, failed = self._fetch_assets(book_id, chapters)
         console.print(f"[green]Downloaded[/] {len(assets)} assets")
 
-        missing = self._fetch_chapters(book_id, chapters, assets)
+        missing = self._fetch_chapters(book_id, chapters, assets, failed)
         if missing:
             self._fetch_missing_assets(book_id, missing, assets)
         self._drop_dangling_refs(chapters, assets)
@@ -377,7 +399,7 @@ class OreillyClient:
             authors = authors or page_authors
             publisher = publisher or page_publisher
 
-        description = catalog.get("description") or info.get("descriptions", {}).get(
+        description = catalog.get("description") or (info.get("descriptions") or {}).get(
             "text/html", ""
         )
         published = info.get("publication_date") or catalog.get("issued") or ""
@@ -391,8 +413,8 @@ class OreillyClient:
             isbn=info.get("isbn") or catalog.get("isbn") or "",
             language=info.get("language") or catalog.get("language") or "en",
             published=published[:10],
-            subjects=[t["name"] for t in catalog.get("topics_payload", []) if t.get("name")],
-            cover_url=catalog.get("cover_url", ""),
+            subjects=[t["name"] for t in catalog.get("topics_payload") or [] if t.get("name")],
+            cover_url=catalog.get("cover_url") or "",
         )
 
     def _get_catalog_entry(self, book_id: str) -> dict:
@@ -448,10 +470,12 @@ class OreillyClient:
         )
 
         chapters: list[Chapter] = []
+        seen: set[str] = set()
         for item in items:
             path = _item_path(item)
-            if not path or not item.get("content_url"):
+            if not path or path in seen or not item.get("content_url"):
                 continue
+            seen.add(path)
             title = _collapse(item.get("title") or "") or PurePosixPath(path).stem
             chapters.append(
                 Chapter(
@@ -477,23 +501,30 @@ class OreillyClient:
             data = []
         nodes = data if isinstance(data, list) else data.get("results", [])
 
-        def build(node: dict) -> TocEntry:
-            return TocEntry(
-                title=_collapse(node.get("title") or ""),
-                path=_item_path(node),
-                fragment=node.get("fragment") or "",
-                children=[build(child) for child in node.get("children", [])],
-            )
-
         known = {c.path for c in chapters}
-        entries = [build(n) for n in nodes]
-        entries = [e for e in entries if e.path in known and e.title]
+
+        def build(node: dict) -> list[TocEntry]:
+            """The node as an entry, or its children when it has no title or its
+            document is not in the book (a part without a page of its own)."""
+            children = [e for child in node.get("children") or [] for e in build(child)]
+            title, path = _collapse(node.get("title") or ""), _item_path(node)
+            if not title or path not in known:
+                return children
+            fragment = node.get("fragment") or ""
+            return [TocEntry(title=title, path=path, fragment=fragment, children=children)]
+
+        entries = [entry for node in nodes for entry in build(node)]
         if not entries:
             entries = [TocEntry(title=c.title, path=c.path) for c in chapters]
         return entries
 
-    def _fetch_assets(self, book_id: str, chapters: list[Chapter]) -> list[Asset]:
-        """Download every non-HTML file of the book (images, CSS, fonts) at its original path."""
+    def _fetch_assets(
+        self, book_id: str, chapters: list[Chapter]
+    ) -> tuple[list[Asset], set[str]]:
+        """Download every non-HTML file of the book (images, CSS, fonts) at its original path.
+
+        Returns the files and the paths of those that could not be downloaded.
+        """
         files = self._paginate(
             f"{API_BASE}epubs/{_book_urn(book_id)}/files/", params={"limit": 500}
         )
@@ -511,6 +542,7 @@ class OreillyClient:
         wanted = list(wanted.values())
 
         assets: list[Asset] = []
+        failed: set[str] = set()
         with self._progress() as progress:
             task = progress.add_task("Assets", total=len(wanted))
             for file in wanted:
@@ -522,6 +554,7 @@ class OreillyClient:
                     response.raise_for_status()
                 except httpx.HTTPError as e:
                     console.print(f"[yellow]Warning: failed to fetch {escape(name)}: {escape(str(e))}[/]")
+                    failed.add(file["full_path"])
                     progress.advance(task)
                     continue
 
@@ -539,15 +572,20 @@ class OreillyClient:
         for stylesheet in (a for a in assets if a.media_type == "text/css"):
             if fonts and b"@font-face" not in stylesheet.data:
                 stylesheet.data += _font_faces(fonts, stylesheet.path).encode("utf-8")
-        return assets
+        return assets, failed
 
     def _fetch_chapters(
-        self, book_id: str, chapters: list[Chapter], assets: list[Asset]
+        self,
+        book_id: str,
+        chapters: list[Chapter],
+        assets: list[Asset],
+        failed: set[str],
     ) -> set[str]:
         """Fetch and clean the HTML of every document with human-like pacing.
 
         Returns the in-book file paths referenced by the chapters that are not
         among the downloaded assets (the file listing occasionally omits some).
+        `failed` are the listed files that could not be downloaded.
         """
         chapter_paths = {c.path for c in chapters}
         asset_paths = {a.path for a in assets}
@@ -577,24 +615,28 @@ class OreillyClient:
                 else:
                     html = response.text
                 chapter.html = self._clean_html(
-                    html, chapter, chapter_paths, asset_paths, book_id, missing
+                    html, chapter, chapter_paths, asset_paths, book_id, missing, failed
                 )
                 progress.advance(task)
         return missing
 
     def _fetch_missing_assets(self, book_id: str, paths: set[str], assets: list[Asset]) -> None:
         """Download files the chapters reference but the listing did not include."""
+        recovered = 0
         for path in sorted(paths):
             human_delay(100, 300)
             try:
-                response = self._get(f"{API_BASE}epubs/{_book_urn(book_id)}/files/{path}")
+                response = self._get(f"{API_BASE}epubs/{_book_urn(book_id)}/files/{quote(path)}")
                 response.raise_for_status()
             except httpx.HTTPError as e:
                 console.print(f"[yellow]Warning: failed to fetch {escape(path)}: {escape(str(e))}[/]")
                 continue
             media_type = response.headers.get("content-type", "application/octet-stream")
             assets.append(Asset(path=path, media_type=media_type.split(";")[0], data=response.content))
-        console.print(f"[green]Recovered[/] {len(paths)} assets missing from the file listing")
+            recovered += 1
+        console.print(
+            f"[green]Recovered[/] {recovered} of {len(paths)} assets missing from the file listing"
+        )
 
     @staticmethod
     def _drop_dangling_refs(chapters: list[Chapter], assets: list[Asset]) -> None:
@@ -608,7 +650,7 @@ class OreillyClient:
         link keeps its text and id and only loses its href. Any other element
         pointing at a missing file (<source>, <link>, SVG <image>) is removed.
         """
-        available = {a.path for a in assets} | {c.filename for c in chapters if c.html}
+        available = {a.path for a in assets} | {c.filename for c in chapters if c.has_content}
         removed = 0
         for chapter in chapters:
             if not chapter.html:
@@ -658,7 +700,8 @@ class OreillyClient:
         chapter_paths: set[str],
         asset_paths: set[str],
         book_id: str,
-        missing: set[str] | None = None,
+        missing: set[str],
+        failed: set[str],
     ) -> str:
         """Unwrap the reader container and point every reference at the local files."""
         if not html:
@@ -680,10 +723,20 @@ class OreillyClient:
             for attr in REF_ATTRS:
                 if tag.has_attr(attr) and isinstance(tag[attr], str):
                     tag[attr] = self._localize_ref(
-                        tag[attr], chapter_dir, chapter_paths, asset_paths, book_id, missing
+                        tag[attr],
+                        chapter_dir,
+                        chapter_paths,
+                        asset_paths,
+                        book_id,
+                        missing,
+                        # A relative path is looked for on the server when it
+                        # is part of the page (not a link) and was not tried.
+                        None if tag.name in ("a", "area") else failed,
                     )
 
-        return "".join(str(child) for child in root.children)
+        # Not str() of each child: that drops the escaping of loose text and the
+        # delimiters of comments, which would show up in the book.
+        return NOT_XML.sub("", root.decode_contents())
 
     @staticmethod
     def _localize_ref(
@@ -692,38 +745,44 @@ class OreillyClient:
         chapter_paths: set[str],
         asset_paths: set[str],
         book_id: str,
-        missing: set[str] | None = None,
+        missing: set[str],
+        tried: set[str] | None,
     ) -> str:
         """Map an O'Reilly URL or in-book path to a relative path inside the EPUB.
 
-        Returns the reference unchanged when it points outside the book. In-book
-        files that are not among the assets are recorded in `missing`.
+        Returns the reference unchanged when it points outside the book, except
+        for a path on O'Reilly's site, which becomes a full URL. In-book files
+        that are not among the assets are recorded in `missing`; those given by
+        a relative path only if they are not in `tried`, and never if it is None.
         """
         if not ref or ref.startswith(("#", "mailto:", "data:", "javascript:", "tel:")):
             return ref
-        parts = urlsplit(ref)
-        if parts.scheme and parts.netloc not in OREILLY_HOSTS:
+        parts = _split_ref(ref)
+        if parts is None or (parts.scheme and parts.netloc not in OREILLY_HOSTS):
             return ref
 
         path = unquote(parts.path)
         files_prefix = f"/api/v2/epubs/{_book_urn(book_id)}/files/"
         view_match = re.match(rf"^/library/view/[^/]+/{re.escape(book_id)}/(.+)$", path)
-        in_book = True
+        fetch = True
         if path.startswith(files_prefix):
             target = path[len(files_prefix):]
         elif view_match:
             target = view_match.group(1)
-        elif parts.netloc or path.startswith("/") or not path:
+        elif parts.netloc or not path:
             return ref
+        elif path.startswith("/"):
+            return urljoin(PUBLIC_SITE, ref)
         else:
             target = posixpath.normpath(posixpath.join(chapter_dir, path))
-            in_book = False
+            fetch = tried is not None and target not in tried and not target.startswith("../")
 
         if target in chapter_paths:
             target = str(PurePosixPath(target).with_suffix(".xhtml"))
         elif target not in asset_paths:
-            if not in_book or missing is None or target.endswith(".html"):
-                return ref
+            if not fetch or target.endswith((".html", ".xhtml", ".htm")):
+                # A relative one is dropped later, by _drop_dangling_refs.
+                return urljoin(PUBLIC_SITE, ref) if ref.startswith("/") else ref
             missing.add(target)
 
         local = posixpath.relpath(target, chapter_dir or ".")
@@ -739,10 +798,12 @@ class OreillyClient:
             )
             if not is_cover or not chapter.html:
                 continue
-            img = BeautifulSoup(chapter.html, "lxml").find("img")
-            if not img or not img.get("src"):
+            # <image> inside an <svg> is how many publishers size the cover.
+            img = BeautifulSoup(chapter.html, "lxml").find(["img", "image"])
+            src = img and (img.get("src") or img.get("xlink:href") or img.get("href"))
+            if not src:
                 continue
-            src = img["src"].split("#")[0]
+            src = src.split("#")[0]
             target = posixpath.normpath(posixpath.join(posixpath.dirname(chapter.path), src))
             for asset in assets:
                 if asset.path == target and asset.media_type.startswith("image/"):
@@ -757,7 +818,10 @@ class OreillyClient:
                 return None
             media_type = response.headers.get("content-type", "image/jpeg").split(";")[0]
             ext = {"image/png": "png", "image/gif": "gif", "image/webp": "webp"}.get(media_type, "jpg")
-            return Asset(path=f"images/cover.{ext}", media_type=media_type, data=response.content)
+            path = f"images/cover.{ext}"
+            if path in {a.path for a in assets}:
+                path = f"images/catalogue-cover.{ext}"  # the book has another image there
+            return Asset(path=path, media_type=media_type, data=response.content)
 
         return None
 

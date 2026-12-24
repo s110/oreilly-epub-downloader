@@ -2,8 +2,10 @@
 
 import re
 from array import array
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 # AAC frames (MP4 samples) always hold 1024 PCM samples per channel here.
@@ -11,15 +13,34 @@ SAMPLES_PER_FRAME = 1024
 
 
 def sanitize_filename(name: str) -> str:
-    """Create a safe filename from a title."""
+    """Create a safe filename from a title; empty when nothing usable is left.
+
+    Leading dots go too: ".NET in Action.epub" would be a hidden file.
+    """
     safe = re.sub(r'[<>:"/\\|?*]', "", name)
-    safe = re.sub(r"\s+", " ", safe).strip()
+    safe = re.sub(r"\s+", " ", safe).strip().lstrip(". ")
     return safe[:100]
 
 
+@contextmanager
+def atomic_write(path: Path) -> Iterator[BinaryIO]:
+    """Open `path` for writing; it only appears, or is replaced, once complete."""
+    part = path.with_name(path.name + ".part")
+    try:
+        with part.open("wb") as out:
+            yield out
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def _xml_id(prefix: str, path: str) -> str:
-    """Build a manifest id that is valid XML and unique per path."""
-    return f"{prefix}-{re.sub(r'[^A-Za-z0-9._-]', '_', path)}"
+    """Build a manifest id that is valid XML and unique per path.
+
+    Every other character, "_" included, becomes its code point, so that
+    "images/fig_4.png" and "images/fig+4.png" do not share an id.
+    """
+    return f"{prefix}-" + re.sub(r"[^A-Za-z0-9.-]", lambda m: f"_{ord(m[0]):x}.", path)
 
 
 @dataclass
@@ -64,6 +85,15 @@ class Chapter:
     @property
     def uid(self) -> str:
         return _xml_id("c", self.path)
+
+    @property
+    def has_content(self) -> bool:
+        """False for a document that was not downloaded or came empty: the EPUB
+        leaves it out and nothing in the book may point at it."""
+        return bool(
+            re.search(r"<(?:img|svg|math|object|video|audio|iframe)\b", self.html)
+            or re.sub(r"<!--.*?-->|<[^>]*>", "", self.html, flags=re.S).strip()
+        )
 
     def __str__(self) -> str:
         return f"Chapter({self.order}: {self.title})"

@@ -147,6 +147,9 @@ class AudiobookFetcher:
             raise ValueError(f"No chapters found for {work_id}.")
         console.print(f"[green]Found[/] {len(refs)} chapters")
 
+        # Before the audio: a session that expires meanwhile must not throw away
+        # hours of audio for want of the cover.
+        cover = self._get_cover(metadata)
         track = AudioTrack(file=tempfile.TemporaryFile())
         chapters: list[AudioChapter] = []
         try:
@@ -173,12 +176,7 @@ class AudiobookFetcher:
             track.file.close()
             raise
 
-        return Audiobook(
-            metadata=metadata,
-            chapters=chapters,
-            track=track,
-            cover=self._get_cover(metadata),
-        )
+        return Audiobook(metadata=metadata, chapters=chapters, track=track, cover=cover)
 
     def _json(self, url: str, what: str) -> Any:
         response = self.client._get(url)

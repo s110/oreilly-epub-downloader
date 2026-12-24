@@ -10,32 +10,19 @@ Two layouts:
 """
 
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
 from urllib.parse import quote
 
 from .m4b import Tags, write_mp4
-from .models import Audiobook, sanitize_filename
+from .models import Audiobook, atomic_write, sanitize_filename
 
 ITUNES = "http://www.itunes.com/dtds/podcast-1.0.dtd"
 FEED_NAME = "feed.xml"
 # Characters kept as they are when the feed's base URL is quoted: the URL
 # syntax and existing %-escapes, so only spaces and non-ASCII get escaped.
 URL_SAFE = ":/?#[]@!$&'()*+,;=%~"
-
-
-@contextmanager
-def _atomic(path: Path):
-    """Open `path` for writing; it only appears once complete."""
-    part = path.with_name(path.name + ".part")
-    try:
-        with part.open("wb") as out:
-            yield out
-        part.replace(path)
-    finally:
-        part.unlink(missing_ok=True)
 
 
 def _tags(book: Audiobook, title: str, track: tuple[int, int] | None = None) -> Tags:
@@ -61,7 +48,7 @@ def write_m4b(book: Audiobook, path: Path) -> Path:
     """The whole audiobook as one file with a chapter per O'Reilly clip."""
     path.parent.mkdir(parents=True, exist_ok=True)
     chapters = [(c.title, c.samples) for c in book.chapters]
-    with _atomic(path) as out:
+    with atomic_write(path) as out:
         write_mp4(out, book.track, _tags(book, book.metadata.title), chapters=chapters)
     return path
 
@@ -81,7 +68,7 @@ def write_chapters(book: Audiobook, directory: Path, feed_url: str | None = None
     total = len(book.chapters)
     written = []
     for i, (chapter, name) in enumerate(zip(book.chapters, names, strict=True), 1):
-        with _atomic(directory / name) as out:
+        with atomic_write(directory / name) as out:
             write_mp4(
                 out,
                 book.track,
@@ -95,7 +82,7 @@ def write_chapters(book: Audiobook, directory: Path, feed_url: str | None = None
     cover_name = ""
     if book.cover:
         cover_name = "cover.png" if book.cover.media_type == "image/png" else "cover.jpg"
-        with _atomic(directory / cover_name) as out:
+        with atomic_write(directory / cover_name) as out:
             out.write(book.cover.data)
         written.append(directory / cover_name)
 
@@ -105,12 +92,12 @@ def write_chapters(book: Audiobook, directory: Path, feed_url: str | None = None
     for chapter, name in zip(book.chapters, names, strict=True):
         seconds = round(chapter.seconds(rate)) if rate else -1
         lines += [f"#EXTINF:{seconds},{chapter.title}", name]
-    with _atomic(playlist) as out:
+    with atomic_write(playlist) as out:
         out.write(("\n".join(lines) + "\n").encode("utf-8"))
     written.append(playlist)
 
     if feed_url:
-        with _atomic(directory / FEED_NAME) as out:
+        with atomic_write(directory / FEED_NAME) as out:
             out.write(podcast_feed(book, names, [p.stat().st_size for p in written[:total]],
                                    feed_url, cover_name))
         written.append(directory / FEED_NAME)
