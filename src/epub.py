@@ -13,7 +13,7 @@ from rich.markup import escape
 
 from .models import Book, Chapter, TocEntry, atomic_write
 
-console = Console()
+console = Console(emoji=False)  # ":100:" in a title is text
 
 
 def create_epub(book: Book, output_path: Path) -> Path:

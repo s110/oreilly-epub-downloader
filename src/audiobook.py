@@ -30,7 +30,15 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from rich.markup import escape
 
-from .client import SITE, OreillyClient, _collapse, _html_to_text, console, human_delay
+from .client import (
+    SITE,
+    OreillyClient,
+    _collapse,
+    _html_to_text,
+    console,
+    describe_error,
+    human_delay,
+)
 from .hls import AdtsReader, HlsError, aac_elementary_stream, parse_master, parse_media
 from .models import Asset, Audiobook, AudioChapter, AudioTrack, BookMetadata
 
@@ -254,7 +262,9 @@ class AudiobookFetcher:
             response = self.client._get(metadata.cover_url)
             response.raise_for_status()
         except httpx.HTTPError as e:
-            console.print(f"[yellow]Warning: failed to fetch cover: {escape(str(e))}[/]")
+            console.print(
+                f"[yellow]Warning: failed to fetch cover: {escape(describe_error(e))}[/]"
+            )
             return None
         media_type = response.headers.get("content-type", "").split(";")[0].strip()
         if media_type not in COVER_TYPES:

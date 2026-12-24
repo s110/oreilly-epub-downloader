@@ -1,10 +1,12 @@
 """Command-line interface for O'Reilly book downloader."""
 
+import os
 import re
 import sys
 from pathlib import Path
 
 import click
+import httpx
 from rich import box
 from rich.console import Console
 from rich.markup import escape
@@ -12,12 +14,12 @@ from rich.table import Table
 
 from .audio_output import FEED_NAME, write_chapters, write_m4b
 from .audiobook import AudiobookFetcher, is_audiobook_id
-from .client import AuthError, OreillyClient
+from .client import AuthError, OreillyClient, describe_error
 from .cookie_auth import load_cookies
 from .epub import create_epub
 from .models import Audiobook, Book, sanitize_filename
 
-console = Console()
+console = Console(emoji=False)  # ":100:" in a title is text
 
 
 def extract_book_id(book_input: str) -> str:
@@ -79,14 +81,17 @@ AUDIO_SUFFIXES = (".m4b", ".m4a")
 
 def check_output(output: Path | None, split: bool) -> None:
     """Refuse, before the download, an -o the result cannot be written to."""
-    if output is None or output.is_dir():
-        return
-    blocker = next((p for p in output.parents if p.exists() and not p.is_dir()), None)
-    if blocker:
-        raise click.BadParameter(f"{blocker} is a file, not a folder", param_hint="-o/--output")
-    if split and output.exists():
+    if output is None:
+        folder = Path("downloads")
+    else:
+        folder = output if split or output.is_dir() else output.parent
+    # os.path.exists() and not Path.exists(), which fails on a folder it cannot enter.
+    existing = next(p for p in (folder, *folder.parents) if os.path.exists(p))
+    if not existing.is_dir():
+        raise click.BadParameter(f"{existing} is a file, not a folder", param_hint="-o/--output")
+    if not os.access(existing, os.W_OK | os.X_OK):
         raise click.BadParameter(
-            f"{output} is a file; --split needs a folder", param_hint="-o/--output"
+            f"no permission to write in {existing.absolute()}", param_hint="-o/--output"
         )
 
 
@@ -237,6 +242,12 @@ def main(
             "Log in to learning.oreilly.com in your browser, export fresh cookies "
             f"to {escape(str(cookies))} (see the README) and run the command again."
         )
+        sys.exit(1)
+    except httpx.HTTPError as e:
+        host = e.request.url.host
+        console.print(f"\n[bold red]Error:[/] {escape(host)}: {escape(describe_error(e))}")
+        if not isinstance(e, httpx.HTTPStatusError):
+            console.print("Check your internet connection and run the command again.")
         sys.exit(1)
     except KeyboardInterrupt:
         console.print("\n[yellow]Cancelled[/]")

@@ -1,5 +1,6 @@
 """O'Reilly API client for fetching book content."""
 
+import json
 import math
 import os
 import posixpath
@@ -29,7 +30,7 @@ from rich.progress import (
 from .cookie_auth import Session
 from .models import Asset, Book, BookMetadata, Chapter, TocEntry
 
-console = Console()
+console = Console(emoji=False)  # ":100:" in a title is text
 
 # OREILLY_DL_BASE_URL points the client at another server (the E2E suite runs
 # it against a local fake of the API). Unset in normal use.
@@ -84,6 +85,17 @@ class AuthError(Exception):
     catch to carry on without optional data; an expired session has to stop
     the download.
     """
+
+
+def describe_error(e: Exception) -> str:
+    """What went wrong with a request, in one line and without its URL."""
+    if isinstance(e, httpx.HTTPStatusError):
+        return f"HTTP {e.response.status_code} {e.response.reason_phrase}".strip()
+    if isinstance(e, httpx.TimeoutException):
+        return "the server took too long to answer"
+    if isinstance(e, json.JSONDecodeError):
+        return "the answer is not valid JSON"
+    return str(e) or type(e).__name__
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -560,7 +572,10 @@ class OreillyClient:
                     response = self._get(file["url"])
                     response.raise_for_status()
                 except httpx.HTTPError as e:
-                    console.print(f"[yellow]Warning: failed to fetch {escape(name)}: {escape(str(e))}[/]")
+                    console.print(
+                        f"[yellow]Warning: failed to fetch {escape(name)}: "
+                        f"{escape(describe_error(e))}[/]"
+                    )
                     failed.add(file["full_path"])
                     progress.advance(task)
                     continue
@@ -608,19 +623,19 @@ class OreillyClient:
                 try:
                     response = self._get(chapter.content_url)
                     response.raise_for_status()
-                except httpx.HTTPError as e:
+                    if "json" in response.headers.get("content-type", ""):
+                        html = response.json().get("content", "")
+                    else:
+                        html = response.text
+                except (httpx.HTTPError, ValueError) as e:  # ValueError: broken JSON
                     console.print(
                         f"[yellow]Warning: failed to fetch {escape(chapter.title)}: "
-                        f"{escape(str(e))}[/]"
+                        f"{escape(describe_error(e))}[/]"
                     )
                     human_delay(2000, 4000)
                     progress.advance(task)
                     continue
 
-                if "json" in response.headers.get("content-type", ""):
-                    html = response.json().get("content", "")
-                else:
-                    html = response.text
                 chapter.html = self._clean_html(
                     html, chapter, chapter_paths, asset_paths, book_id, missing, failed
                 )
@@ -636,7 +651,10 @@ class OreillyClient:
                 response = self._get(f"{API_BASE}epubs/{_book_urn(book_id)}/files/{quote(path)}")
                 response.raise_for_status()
             except httpx.HTTPError as e:
-                console.print(f"[yellow]Warning: failed to fetch {escape(path)}: {escape(str(e))}[/]")
+                console.print(
+                    f"[yellow]Warning: failed to fetch {escape(path)}: "
+                    f"{escape(describe_error(e))}[/]"
+                )
                 continue
             media_type = response.headers.get("content-type", "application/octet-stream")
             assets.append(Asset(path=path, media_type=media_type.split(";")[0], data=response.content))
@@ -827,7 +845,9 @@ class OreillyClient:
                 response = self._get(metadata.cover_url)
                 response.raise_for_status()
             except httpx.HTTPError as e:
-                console.print(f"[yellow]Warning: failed to fetch cover: {escape(str(e))}[/]")
+                console.print(
+                    f"[yellow]Warning: failed to fetch cover: {escape(describe_error(e))}[/]"
+                )
                 return None
             media_type = response.headers.get("content-type", "image/jpeg").split(";")[0]
             ext = {"image/png": "png", "image/gif": "gif", "image/webp": "webp"}.get(media_type, "jpg")

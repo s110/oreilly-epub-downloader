@@ -18,7 +18,14 @@ class Session:
 
 def load_cookies(cookie_file: Path) -> Session:
     """Load session from a JSON cookie file."""
-    data = json.loads(cookie_file.read_text(encoding="utf-8-sig"))
+    try:
+        data = json.loads(cookie_file.read_text(encoding="utf-8-sig"))
+    except ValueError:
+        # The usual slip is copying the quotes the browser console adds.
+        raise ValueError(
+            f"{cookie_file} is not valid JSON. It has to start with {{ and end with }}, "
+            "without the quotes the browser console puts around it."
+        ) from None
 
     if isinstance(data, dict):
         cookies = data

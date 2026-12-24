@@ -803,18 +803,22 @@ def main() -> int:
             f"exit={proc.returncode} error_shown={said} older_copy_kept={kept}",
         )
 
-        # An -o that cannot be written is refused before downloading anything.
+        # An -o that cannot be written is refused before downloading anything:
+        # under a file, and in a folder without write permission.
+        locked = tmp / "locked"
+        locked.mkdir(mode=0o555)
         with FakeOreilly() as server:
-            proc = run_cli(
-                server.base_url,
-                E2E / "fixtures/session-valid.json",
-                out / EXPECTED_FILENAME / "libro.epub",
-            )
+            exits = [
+                run_cli(
+                    server.base_url, E2E / "fixtures/session-valid.json", target
+                ).returncode
+                for target in (out / EXPECTED_FILENAME / "libro.epub", locked)
+            ]
             requests = sum(server.hits.values())
         checks.add(
             "unusable_output_refused_before_download",
-            proc.returncode != 0 and requests == 0,
-            f"exit={proc.returncode} requests={requests}",
+            0 not in exits and requests == 0,
+            f"exits={exits} requests={requests}",
         )
 
         # Last run: expired session.
