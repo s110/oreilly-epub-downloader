@@ -755,6 +755,7 @@ class OreillyClient:
         that are not among the assets are recorded in `missing`; those given by
         a relative path only if they are not in `tried`, and never if it is None.
         """
+        ref = ref.strip()  # as browsers do: " https://..." is not a relative path
         if not ref or ref.startswith(("#", "mailto:", "data:", "javascript:", "tel:")):
             return ref
         parts = _split_ref(ref)
