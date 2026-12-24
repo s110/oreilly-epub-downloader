@@ -33,10 +33,11 @@ def extract_book_id(book_input: str) -> str:
     if match:
         return match.group(1).upper()
 
-    url_pattern = r"learning\.oreilly\.com/library/view/[^/]+/(\d+)"
-    match = re.search(url_pattern, book_input)
+    # ISBN-10 ids may end in X.
+    url_pattern = r"oreilly\.com/library/view/[^/]+/(\d+X?)"
+    match = re.search(url_pattern, book_input, re.I)
     if match:
-        return match.group(1)
+        return match.group(1).upper()
 
     # Other audiobook URLs: .../videos/<slug>/<id>/[<clip>/], urn:orm:audiobook:<id>
     match = re.search(r"/videos/[^/]+/([^/?#]+)|urn:orm:audiobook:([^:/?#]+)", book_input)
@@ -53,21 +54,31 @@ def extract_book_id(book_input: str) -> str:
     return book_input
 
 
+def _with_suffix(output: Path, suffixes: tuple[str, ...]) -> Path:
+    """`output` if it ends in one of `suffixes`, else with the first one appended.
+
+    Appended and not swapped: "Python 3.12" would become "Python 3.epub".
+    """
+    if output.suffix.lower() in suffixes:
+        return output
+    return output.with_name(output.name + suffixes[0])
+
+
 def resolve_output(output: Path | None, book: Book) -> Path:
     """Where to write the EPUB: explicit file, a directory, or ./downloads/<title>.epub."""
-    default_name = f"{sanitize_filename(book.metadata.title)}.epub"
+    default_name = f"{sanitize_filename(book.metadata.title) or book.metadata.id}.epub"
     if output is None:
         return Path("downloads") / default_name
     if output.is_dir():
         return output / default_name
-    return output if output.suffix == ".epub" else output.with_suffix(".epub")
+    return _with_suffix(output, (".epub",))
 
 
 AUDIO_SUFFIXES = (".m4b", ".m4a")
 
 
-def check_audio_output(output: Path | None, split: bool) -> None:
-    """Refuse, before the download, an -o the audiobook cannot be written to."""
+def check_output(output: Path | None, split: bool) -> None:
+    """Refuse, before the download, an -o the result cannot be written to."""
     if output is None or output.is_dir():
         return
     blocker = next((p for p in output.parents if p.exists() and not p.is_dir()), None)
@@ -83,8 +94,8 @@ def resolve_audio_output(output: Path | None, book: Audiobook, split: bool) -> P
     """Where to write the audiobook, with the same rules as resolve_output.
 
     An existing directory gets <title>.m4b (or the <title>/ folder with
-    --split) inside it. Any other path is the target itself: the file, whose
-    suffix becomes .m4b unless it is .m4b or .m4a, or with --split the folder.
+    --split) inside it. Any other path is the target itself: the file, with
+    .m4b appended unless it ends in .m4b or .m4a, or with --split the folder.
     Default: ./downloads/<title>.m4b or ./downloads/<title>/.
     """
     name = sanitize_filename(book.metadata.title) or book.metadata.id
@@ -92,9 +103,7 @@ def resolve_audio_output(output: Path | None, book: Audiobook, split: bool) -> P
         return Path("downloads") / (name if split else f"{name}.m4b")
     if output.is_dir():
         return output / name if split else output / f"{name}.m4b"
-    if split or output.suffix.lower() in AUDIO_SUFFIXES:
-        return output
-    return output.with_suffix(".m4b")
+    return output if split else _with_suffix(output, AUDIO_SUFFIXES)
 
 
 def _duration(seconds: float) -> str:
@@ -124,6 +133,13 @@ def print_audio_summary(book: Audiobook, output_path: Path, files: list[Path]) -
     console.print(f"[bold green]Done:[/] {escape(str(output_path))}")
 
 
+def _content(book: Book) -> str:
+    documents = sum(c.has_content for c in book.chapters)
+    text = f"{documents} documents, {len(book.assets)} assets"
+    left_out = len(book.chapters) - documents
+    return text + (f" [yellow]({left_out} documents left out)[/]" if left_out else "")
+
+
 def print_summary(book: Book, output_path: Path) -> None:
     m = book.metadata
     table = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
@@ -136,7 +152,7 @@ def print_summary(book: Book, output_path: Path) -> None:
     table.add_row("ISBN", escape(m.isbn) or "[yellow]unknown[/]")
     table.add_row("Subjects", escape(", ".join(m.subjects)) or "[dim]none[/]")
     table.add_row("Cover", escape(book.cover.path) if book.cover else "[yellow]none[/]")
-    table.add_row("Content", f"{len(book.chapters)} documents, {len(book.assets)} assets")
+    table.add_row("Content", _content(book))
     table.add_row("Size", f"{output_path.stat().st_size / 1_000_000:.1f} MB")
     console.print(table)
     console.print(f"[bold green]Done:[/] {escape(str(output_path))}")
@@ -189,8 +205,7 @@ def main(
     if (split or feed_url) and not audiobook:
         raise click.UsageError("--split and --feed-url only apply to audiobooks")
     split = split or bool(feed_url)
-    if audiobook:
-        check_audio_output(output, split)
+    check_output(output, split)
     kind = "audiobook" if audiobook else "book"
     console.print(f"[bold]Downloading {kind}:[/] {escape(book_id)}")
 

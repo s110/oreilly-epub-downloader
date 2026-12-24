@@ -57,7 +57,8 @@ Audiobook IDs end in `AU`. You can also paste the player URL
 (`https://learning.oreilly.com/videos/<slug>/<id>/...`) or a
 `/library/view/<slug>/<id>/` URL. `-o` works as for books: an existing folder
 gets `<title>.m4b` (or the `<title>/` folder with `--split`) inside it, and any
-other path is the file (`.m4b` or `.m4a`) or, with `--split`, the folder.
+other path is the file (`.m4b` is added unless it ends in `.m4b` or `.m4a`) or,
+with `--split`, the folder.
 
 ```bash
 # One .m4b with chapters, cover and tags (Apple Books, BookPlayer, VLC...)
@@ -95,7 +96,11 @@ retried up to three times with a short backoff, honouring `Retry-After` up to
 30 seconds. A file that still cannot be downloaded is left out with a warning,
 and the EPUB never points at it: a missing image shows as the text
 `[Image not available: <alt text>]` (a `span.missing-image` you can style),
-and a link to a missing file keeps its text but stops being a link.
+and a link to a missing file keeps its text but stops being a link. The summary
+says how many documents were left out.
+
+The output file is only created, or replaced, once it is complete: a full disk
+or an interrupted run stops with an error and leaves an older copy as it was.
 
 ## Refreshing Cookies
 
