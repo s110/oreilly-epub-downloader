@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from html import unescape
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit
@@ -214,6 +215,7 @@ def _font_faces(fonts: list[Asset], css_path: str) -> str:
 
 # Attributes that can point at another file of the book.
 REF_ATTRS = ("src", "href", "poster", "xlink:href", "data")
+REF_IN_TEXT = re.compile(rf"""\b(?:{"|".join(REF_ATTRS)})=(?:"([^"]*)"|'([^']*)')""")
 
 
 def _split_ref(ref: str) -> SplitResult | None:
@@ -651,41 +653,46 @@ class OreillyClient:
         pointing at a missing file (<source>, <link>, SVG <image>) is removed.
         """
         available = {a.path for a in assets} | {c.filename for c in chapters if c.has_content}
+
+        def dangles(ref: str, chapter_dir: str) -> bool:
+            parts = _split_ref(ref) if _is_relative_ref(ref) else None
+            if parts is None:
+                return False
+            path = unquote(parts.path)
+            return posixpath.normpath(posixpath.join(chapter_dir, path)) not in available
+
         removed = 0
         for chapter in chapters:
-            if not chapter.html:
+            chapter_dir = posixpath.dirname(chapter.path)
+            # Parsing is slow and most chapters miss nothing: search the text first.
+            refs = {unescape(a or b) for a, b in REF_IN_TEXT.findall(chapter.html)}
+            if not any(dangles(ref, chapter_dir) for ref in refs):
                 continue
             # html.parser, unlike lxml, does not move fragment content around.
             soup = BeautifulSoup(chapter.html, "html.parser")
-            chapter_dir = posixpath.dirname(chapter.path)
-            changed = False
-            for tag in soup.find_all(True):
-                if tag.decomposed:
-                    continue
-                for attr in REF_ATTRS:
-                    ref = tag.get(attr)
-                    if not isinstance(ref, str) or not _is_relative_ref(ref):
-                        continue
-                    path = unquote(urlsplit(ref).path)
-                    target = posixpath.normpath(posixpath.join(chapter_dir, path))
-                    if target in available:
-                        continue
-                    if tag.name == "img":
-                        alt = _collapse(tag.get("alt") or "")
-                        label = "Image not available" + (f": {alt}" if alt else "")
-                        span = soup.new_tag("span", attrs={"class": "missing-image"})
-                        if tag.get("id"):
-                            span["id"] = tag["id"]
-                        span.string = f"[{label}]"
-                        tag.replace_with(span)
-                    elif tag.name in ("a", "area"):
-                        del tag[attr]
-                    else:
-                        tag.decompose()
-                    changed = True
-                    removed += 1
-                    break
-            if changed:
+            broken = [
+                (tag, attr)
+                for tag in soup.find_all(True)
+                for attr in REF_ATTRS
+                if isinstance(tag.get(attr), str) and dangles(tag[attr], chapter_dir)
+            ]
+            for tag, attr in broken:
+                if tag.decomposed or not tag.parent:
+                    continue  # gone already, with its container or for another attribute
+                removed += 1
+                if tag.name in ("a", "area"):
+                    del tag[attr]
+                elif tag.name == "img":
+                    alt = _collapse(tag.get("alt") or "")
+                    label = "Image not available" + (f": {alt}" if alt else "")
+                    span = soup.new_tag("span", attrs={"class": "missing-image"})
+                    if tag.get("id"):
+                        span["id"] = tag["id"]
+                    span.string = f"[{label}]"
+                    tag.replace_with(span)
+                else:
+                    tag.decompose()
+            if broken:
                 chapter.html = str(soup)
         if removed:
             console.print(
