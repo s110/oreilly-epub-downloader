@@ -21,6 +21,7 @@ import json
 import os
 import posixpath
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -63,6 +64,8 @@ SPINE = [
     "text/part02.xhtml",
     "text/ch03.xhtml",
     "text/appa.xhtml",
+    # the book's own contents page, whose name is also ebooklib's for the nav
+    "nav.xhtml",
 ]
 
 # (title, href relative to the OPF directory, children)
@@ -86,6 +89,7 @@ EXPECTED_TOC = [
             ("3.1 Rutas migratorias", "text/ch03.xhtml#sec-3-1", []),
         ]),
     ]),
+    # "Parte III. Anexos" has no document of its own: its chapter moves up.
     ("Apéndice A. Glosario", "text/appa.xhtml", []),
     # "Índice" points at a document the book does not have and is dropped;
     # the untitled entry is dropped too.
@@ -162,6 +166,7 @@ def run_cli(
     out_dir: Path,
     target: str = BOOK_URL,
     extra: tuple[str, ...] = (),
+    max_file_size: int | None = None,
 ) -> subprocess.CompletedProcess:
     # Any request that is not for the fake server goes to a dead proxy and fails.
     dead_proxy = "http://127.0.0.1:9"
@@ -177,6 +182,12 @@ def run_cli(
         NO_COLOR="1",
         TERM="dumb",
     )
+
+    def limit_file_size() -> None:
+        # Writing past the limit fails with an OSError, as a full disk does.
+        hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+        resource.setrlimit(resource.RLIMIT_FSIZE, (max_file_size, hard))
+
     script = Path(sys.executable).with_name("oreilly-dl")
     cli = [str(script)] if script.exists() else [sys.executable, "-m", "src.cli"]
     return subprocess.run(
@@ -186,6 +197,7 @@ def run_cli(
         capture_output=True,
         text=True,
         timeout=300,
+        preexec_fn=limit_file_size if max_file_size else None,
     )
 
 
@@ -449,6 +461,26 @@ def check_book(
                 return False, f"{name} bytes differ"
         return True, f"srcs={found}"
 
+    def images_unlisted_relative():
+        src, target = img("text/ch02.xhtml", "fig-2-2")
+        ok = epub.has(target) and epub.read(target) == fixture(
+            "content/images/fig2-2.png"
+        )
+        return ok, f"src={src} statuses={statuses.get('images/fig2-2.png')}"
+
+    def package_unique():
+        # Two entries with one name, or two items with one id, and the reader
+        # picks either of them.
+        ids = [i.get("id") for i in epub.opf.findall("opf:manifest/opf:item", NS)]
+        names = epub.zip.namelist()
+        repeated = sorted(
+            {x for x in ids if ids.count(x) > 1}
+            | {n for n in names if names.count(n) > 1}
+        )
+        contents = " ".join(epub.soup("nav.xhtml").get_text().split())
+        ok = not repeated and "2.1 Caminos" in contents and "Apéndice" not in contents
+        return ok, f"repeated={repeated} nav.xhtml={contents[:60]!r}"
+
     def missing_image_continues():
         warned = "fig2-1.png" in stdout and "Warning" in stdout
         ch02 = epub.soup("text/ch02.xhtml")
@@ -559,11 +591,23 @@ def check_book(
     def external_links():
         soup = epub.soup("text/ch01.xhtml")
         web, mail = soup.find(id="ext-web")["href"], soup.find(id="ext-mail")["href"]
+        # Not a valid URL, as in many technical books: kept as printed.
+        placeholder = soup.find(id="ext-placeholder")["href"]
+        # A path on O'Reilly's site means nothing inside the EPUB.
+        other = soup.find(id="ext-book")["href"]
         ok = (
             web == "https://example.org/%C3%B1and%C3%BA?x=1&y=2"
             and mail == "mailto:autores@example.org"
+            and placeholder == "http://[tu-dominio]:8080/"
+            and other == "https://learning.oreilly.com/library/view/otro-libro/9780000000002/ch05.html#s1"
         )
-        return ok, f"web={web} mail={mail}"
+        return ok, f"web={web} mail={mail} placeholder={placeholder} book={other}"
+
+    def loose_text():
+        # Text and comments directly under the reader's container.
+        text = " ".join(epub.soup("text/appa.xhtml").find("body").get_text().split())
+        ok = text.startswith("Las etiquetas <b> van en negrita.")
+        return ok, f"text={text[:80]!r}"
 
     def reader_artifacts():
         problems = []
@@ -584,9 +628,10 @@ def check_book(
             ):
                 problems.append(f"{doc}: reader markup")
             links = [
-                link.get("href") for link in soup.find_all("link", rel="stylesheet")
+                epub.resolve(doc, link.get("href"))
+                for link in soup.find_all("link", rel="stylesheet")
             ]
-            if links != ["../styles/book.css"]:
+            if links != ["styles/book.css"]:
                 problems.append(f"{doc}: stylesheets {links}")
         return not problems, f"problems={problems}"
 
@@ -623,6 +668,8 @@ def check_book(
         ("toc_ncx_nested", toc_ncx),
         ("images_relative_rewritten", images_relative),
         ("images_absolute_urls_recovered", images_absolute),
+        ("images_unlisted_relative_recovered", images_unlisted_relative),
+        ("package_names_and_ids_unique", package_unique),
         ("missing_image_404_warns_and_continues", missing_image_continues),
         ("flaky_image_500_once_recovered", flaky_image),
         ("flaky_chapter_500_once_recovered", flaky_chapter),
@@ -631,6 +678,7 @@ def check_book(
         ("no_dangling_references", no_dangling),
         ("cross_chapter_links_and_footnotes", cross_links),
         ("external_links_untouched", external_links),
+        ("loose_text_and_comments", loose_text),
         ("reader_markup_removed", reader_artifacts),
         ("stylesheet_localized", css_localized),
         ("no_fake_server_url_in_epub", no_server_leak),
@@ -648,13 +696,16 @@ def main() -> int:
         tmp = Path(tmp)
 
         # Run 1 and 2: valid session, fresh server each time (the flaky image
-        # fails once per server). Run 2 only proves the output is repeatable.
+        # fails once per server). Run 2 proves the output is repeatable and that
+        # an -o file name with a dot in it is kept whole.
         for attempt in (1, 2):
             out = tmp / f"ok{attempt}"
             out.mkdir()
             with FakeOreilly() as server:
                 proc = run_cli(
-                    server.base_url, E2E / "fixtures/session-valid.json", out
+                    server.base_url,
+                    E2E / "fixtures/session-valid.json",
+                    out if attempt == 1 else out / "Grafos v1.2",
                 )
                 base_url = server.base_url
                 statuses = dict(server.statuses)
@@ -681,6 +732,12 @@ def main() -> int:
                     base_url,
                     statuses,
                 )
+            else:
+                checks.add(
+                    "output_name_with_a_dot_kept",
+                    produced == ["Grafos v1.2.epub"],
+                    f"files={produced}",
+                )
             if produced:
                 hashes.append(normalized_hash(out / produced[0], base_url))
         if len(hashes) == 2:
@@ -692,7 +749,40 @@ def main() -> int:
                 else "normalized hashes of two runs differ",
             )
 
-        # Run 3: expired session.
+        # Run 3: the disk fills up while the EPUB is written over an older copy.
+        out = tmp / "full"
+        out.mkdir()
+        (out / EXPECTED_FILENAME).write_bytes(b"older copy")
+        with FakeOreilly() as server:
+            proc = run_cli(
+                server.base_url,
+                E2E / "fixtures/session-valid.json",
+                out,
+                max_file_size=2048,
+            )
+        kept = {p.name: p.read_bytes() == b"older copy" for p in out.iterdir()}
+        said = "Error:" in proc.stdout and "Done:" not in proc.stdout
+        checks.add(
+            "failed_write_reported_and_older_copy_kept",
+            proc.returncode != 0 and said and kept == {EXPECTED_FILENAME: True},
+            f"exit={proc.returncode} error_shown={said} older_copy_kept={kept}",
+        )
+
+        # An -o that cannot be written is refused before downloading anything.
+        with FakeOreilly() as server:
+            proc = run_cli(
+                server.base_url,
+                E2E / "fixtures/session-valid.json",
+                out / EXPECTED_FILENAME / "libro.epub",
+            )
+            requests = sum(server.hits.values())
+        checks.add(
+            "unusable_output_refused_before_download",
+            proc.returncode != 0 and requests == 0,
+            f"exit={proc.returncode} requests={requests}",
+        )
+
+        # Last run: expired session.
         out = tmp / "expired"
         out.mkdir()
         with FakeOreilly() as server:

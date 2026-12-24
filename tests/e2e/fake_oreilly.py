@@ -12,8 +12,9 @@ relies on:
 - `images/fig3-2.png` is listed but always answers 503;
 - `styles/book.css` answers 429 with `Retry-After: 1` on its first request
   and 200 afterwards;
-- `images/fig1-2.png` and `images/fig1-3.png` are not in the file listing and
-  are only reachable through the per-file endpoint.
+- `images/fig1-2.png`, `images/fig1-3.png` and `images/fig2-2.png` are not in
+  the file listing and are only reachable through the per-file endpoint;
+- `text/ch01.html` is listed twice, once in each page of the chapter listing.
 
 The same server fakes the audiobook flow (`fixtures/audiobook/`), with
 O'Reilly's API, Kaltura (`/kaltura/`, OREILLY_DL_KALTURA_URL) and Kaltura's
@@ -58,6 +59,7 @@ RATE_LIMITED_ONCE = {"styles/book.css"}
 ALWAYS_UNAVAILABLE = {"images/fig3-2.png"}
 MEDIA_TYPES = {
     ".html": "text/html; charset=utf-8",
+    ".xhtml": "application/xhtml+xml; charset=utf-8",
     ".css": "text/css",
     ".png": "image/png",
 }

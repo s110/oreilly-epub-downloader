@@ -16,7 +16,9 @@
       {"title": "3.1 Rutas migratorias", "reference_id": "9781234567897-/text/ch03.html", "fragment": "sec-3-1", "children": []}
     ]}
   ]},
-  {"title": "Apéndice A. Glosario", "reference_id": "9781234567897-/text/appa.html", "fragment": "", "children": []},
+  {"title": "Parte III. Anexos", "reference_id": "9781234567897-/text/part03.html", "fragment": "", "children": [
+    {"title": "Apéndice A. Glosario", "reference_id": "9781234567897-/text/appa.html", "fragment": "", "children": null}
+  ]},
   {"title": "Índice", "reference_id": "9781234567897-/text/ix.html", "fragment": "", "children": []},
   {"title": "", "reference_id": "9781234567897-/text/ch03.html", "fragment": "", "children": []}
 ]
