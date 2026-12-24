@@ -19,7 +19,8 @@ def sanitize_filename(name: str) -> str:
     """
     safe = re.sub(r'[<>:"/\\|?*]', "", name)
     safe = re.sub(r"\s+", " ", safe).strip().lstrip(". ")
-    return safe[:100]
+    # Most file systems stop at 255 bytes, which 100 Japanese characters exceed.
+    return safe[:100].encode("utf-8")[:230].decode("utf-8", "ignore").rstrip()
 
 
 @contextmanager
