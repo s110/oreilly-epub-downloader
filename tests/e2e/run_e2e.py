@@ -383,7 +383,10 @@ def check_book(
 
     def metadata_description():
         got = [e.text for e in epub.dc("description")]
-        want = ["Un libro ficticio sobre árboles.\n\nCubre grafos.\n\nIncluye ñandúes."]
+        want = [
+            "Qué aprenderás\n\nDesde cero.\n\nUn libro ficticio sobre árboles.\n\n"
+            "Cubre grafos.\n\nIncluye ñandúes."
+        ]
         return got == want, f"description={got!r}"
 
     def cover():

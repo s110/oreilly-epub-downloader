@@ -161,9 +161,14 @@ def _html_to_text(html: str) -> str:
     if not html:
         return ""
     soup = BeautifulSoup(html, "lxml")
-    # Outermost blocks only: the text of "<li><p>x</p></li>" counts once.
-    blocks = [b for b in soup.find_all(["p", "li"]) if not b.find_parent(["p", "li"])]
-    paragraphs = [_inline_text(b) for b in blocks] or [_inline_text(soup)]
+    # Cut at every block boundary, so that a heading or text outside any <p>
+    # is kept too. NOT_XML characters never reach the output: one is the mark.
+    for block in soup.find_all([t for t in BLOCK_TAGS if t != "br"]):
+        block.insert_before("\x00")
+        block.insert_after("\x00")
+    for br in soup.find_all("br"):
+        br.replace_with(" ")
+    paragraphs = (_collapse(part) for part in soup.get_text().split("\x00"))
     return "\n\n".join(p for p in paragraphs if p)
 
 
