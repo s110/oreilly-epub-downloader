@@ -9,7 +9,7 @@ from ebooklib import epub
 from rich.console import Console
 from rich.markup import escape
 
-from .models import Book, Chapter, TocEntry
+from .models import Book, Chapter, TocEntry, atomic_write
 
 console = Console()
 
@@ -56,11 +56,20 @@ def create_epub(book: Book, output_path: Path) -> Path:
             {"type": "text", "href": start_page.filename, "title": "Start of Text"}
         )
 
+    # The book may have a "nav.xhtml" of its own; a second one with the same
+    # name would hide it.
+    taken = {item.file_name for item in epub_book.get_items()}
+    names = itertools.chain(["nav.xhtml"], (f"nav-{n}.xhtml" for n in itertools.count(2)))
     epub_book.add_item(epub.EpubNcx())
-    epub_book.add_item(epub.EpubNav())
+    epub_book.add_item(epub.EpubNav(file_name=next(n for n in names if n not in taken)))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    epub.write_epub(str(output_path), epub_book, {"epub3_pages": False})
+    # EpubWriter and not write_epub(), which swallows the errors of the write
+    # (a full disk) and would leave a cut file as if it were good.
+    with atomic_write(output_path) as out:
+        writer = epub.EpubWriter(out, epub_book, {"epub3_pages": False})
+        writer.process()
+        writer.write()
     return output_path
 
 
@@ -155,7 +164,7 @@ def _add_chapters(
     """Add one XHTML document per chapter, keyed by original path, in reading order."""
     documents: dict[str, epub.EpubHtml] = {}
     for chapter in book.chapters:
-        if len(chapter.html.strip()) < 50:
+        if not chapter.has_content:
             console.print(f"[dim]Skipping empty document: {escape(chapter.title)}[/]")
             continue
 
