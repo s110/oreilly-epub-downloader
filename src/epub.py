@@ -6,12 +6,14 @@ import re
 from pathlib import Path, PurePosixPath
 
 from ebooklib import epub
+from lxml import etree
+from lxml import html as lxml_html
 from rich.console import Console
 from rich.markup import escape
 
 from .models import Book, Chapter, TocEntry, atomic_write
 
-console = Console()
+console = Console(emoji=False)  # ":100:" in a title is text
 
 
 def create_epub(book: Book, output_path: Path) -> Path:
@@ -158,6 +160,77 @@ def _add_assets(epub_book: epub.EpubBook, book: Book) -> list[epub.EpubItem]:
     return stylesheets
 
 
+XHTML = "http://www.w3.org/1999/xhtml"
+FOREIGN = {"svg": "http://www.w3.org/2000/svg", "math": "http://www.w3.org/1998/Math/MathML"}
+# SVG names with capitals. HTML parsers read them in lower case, and an XHTML
+# reader ignores "viewbox" (the drawing is not scaled) and "lineargradient".
+# fmt: off
+SVG_NAMES = {name.lower(): name for name in (
+    # elements
+    "animateMotion", "animateTransform", "clipPath", "feBlend", "feColorMatrix",
+    "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting",
+    "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB",
+    "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode",
+    "feMorphology", "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile",
+    "feTurbulence", "foreignObject", "linearGradient", "radialGradient", "textPath",
+    # attributes
+    "attributeName", "attributeType", "baseFrequency", "calcMode", "clipPathUnits",
+    "diffuseConstant", "edgeMode", "filterUnits", "gradientTransform", "gradientUnits",
+    "kernelMatrix", "kernelUnitLength", "keyPoints", "keySplines", "keyTimes", "lengthAdjust",
+    "limitingConeAngle", "markerHeight", "markerUnits", "markerWidth", "maskContentUnits",
+    "maskUnits", "numOctaves", "pathLength", "patternContentUnits", "patternTransform",
+    "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ", "preserveAlpha",
+    "preserveAspectRatio", "primitiveUnits", "refX", "refY", "repeatCount", "repeatDur",
+    "requiredExtensions", "specularConstant", "specularExponent", "spreadMethod",
+    "startOffset", "stdDeviation", "stitchTiles", "surfaceScale", "systemLanguage",
+    "tableValues", "targetX", "targetY", "textLength", "viewBox", "xChannelSelector",
+    "yChannelSelector", "zoomAndPan",
+)}
+# fmt: on
+
+
+class _Document(epub.EpubHtml):
+    """A chapter, written with the whitespace it came with.
+
+    ebooklib indents a page that has no whitespace between its elements. That
+    is visible: a <pre> made of highlighted tokens gets one token per line, and
+    "<em>un</em><b>usual</b>" a space in the middle of the word.
+    """
+
+    def get_content(self, default: str | bytes | None = None) -> bytes:
+        page = lxml_html.document_fromstring(
+            b"<html><body>" + self.content + b"</body></html>",
+            parser=lxml_html.HTMLParser(encoding="utf-8"),
+        )
+        for name, namespace in FOREIGN.items():
+            for element in page.iter(name):
+                if "xmlns" not in element.attrib:
+                    element.set("xmlns", namespace)
+        for svg in page.iter("svg"):
+            for element in svg.iter(etree.Element):
+                element.tag = SVG_NAMES.get(element.tag, element.tag)
+                for name in [n for n in element.attrib if n in SVG_NAMES]:
+                    element.set(SVG_NAMES[name], element.attrib.pop(name))
+
+        root = etree.Element(
+            "html",
+            {"lang": self.lang, "{http://www.w3.org/XML/1998/namespace}lang": self.lang},
+            nsmap={
+                None: XHTML,
+                "epub": "http://www.idpf.org/2007/ops",
+                "xlink": "http://www.w3.org/1999/xlink",
+            },
+        )
+        head = etree.SubElement(root, "head")
+        etree.SubElement(head, "title").text = self.title
+        for link in self.links:
+            etree.SubElement(head, "link", link)
+        root.append(page.find("body"))
+        return etree.tostring(
+            root, encoding="utf-8", xml_declaration=True, doctype="<!DOCTYPE html>"
+        )
+
+
 def _add_chapters(
     epub_book: epub.EpubBook, book: Book, stylesheets: list[epub.EpubItem]
 ) -> dict[str, epub.EpubHtml]:
@@ -168,7 +241,7 @@ def _add_chapters(
             console.print(f"[dim]Skipping empty document: {escape(chapter.title)}[/]")
             continue
 
-        document = epub.EpubHtml(
+        document = _Document(
             uid=chapter.uid,
             file_name=chapter.filename,
             title=chapter.title,

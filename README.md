@@ -29,7 +29,8 @@ pip install -e .
    ```javascript
    JSON.stringify(Object.fromEntries(document.cookie.split('; ').map(c => [c.slice(0, c.indexOf('=')), c.slice(c.indexOf('=') + 1)])))
    ```
-4. Save the output to `cookies.json`
+4. Save the output to `cookies.json`, from the first `{` to the last `}`: leave out
+   the quotes the console puts around it
 
 ### 2. Download books
 

@@ -1,5 +1,6 @@
 """O'Reilly API client for fetching book content."""
 
+import json
 import math
 import os
 import posixpath
@@ -9,6 +10,7 @@ import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from html import unescape
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import SplitResult, quote, unquote, urljoin, urlsplit
@@ -28,7 +30,7 @@ from rich.progress import (
 from .cookie_auth import Session
 from .models import Asset, Book, BookMetadata, Chapter, TocEntry
 
-console = Console()
+console = Console(emoji=False)  # ":100:" in a title is text
 
 # OREILLY_DL_BASE_URL points the client at another server (the E2E suite runs
 # it against a local fake of the API). Unset in normal use.
@@ -83,6 +85,17 @@ class AuthError(Exception):
     catch to carry on without optional data; an expired session has to stop
     the download.
     """
+
+
+def describe_error(e: Exception) -> str:
+    """What went wrong with a request, in one line and without its URL."""
+    if isinstance(e, httpx.HTTPStatusError):
+        return f"HTTP {e.response.status_code} {e.response.reason_phrase}".strip()
+    if isinstance(e, httpx.TimeoutException):
+        return "the server took too long to answer"
+    if isinstance(e, json.JSONDecodeError):
+        return "the answer is not valid JSON"
+    return str(e) or type(e).__name__
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -160,9 +173,14 @@ def _html_to_text(html: str) -> str:
     if not html:
         return ""
     soup = BeautifulSoup(html, "lxml")
-    # Outermost blocks only: the text of "<li><p>x</p></li>" counts once.
-    blocks = [b for b in soup.find_all(["p", "li"]) if not b.find_parent(["p", "li"])]
-    paragraphs = [_inline_text(b) for b in blocks] or [_inline_text(soup)]
+    # Cut at every block boundary, so that a heading or text outside any <p>
+    # is kept too. NOT_XML characters never reach the output: one is the mark.
+    for block in soup.find_all([t for t in BLOCK_TAGS if t != "br"]):
+        block.insert_before("\x00")
+        block.insert_after("\x00")
+    for br in soup.find_all("br"):
+        br.replace_with(" ")
+    paragraphs = (_collapse(part) for part in soup.get_text().split("\x00"))
     return "\n\n".join(p for p in paragraphs if p)
 
 
@@ -214,6 +232,7 @@ def _font_faces(fonts: list[Asset], css_path: str) -> str:
 
 # Attributes that can point at another file of the book.
 REF_ATTRS = ("src", "href", "poster", "xlink:href", "data")
+REF_IN_TEXT = re.compile(rf"""\b(?:{"|".join(REF_ATTRS)})=(?:"([^"]*)"|'([^']*)')""")
 
 
 def _split_ref(ref: str) -> SplitResult | None:
@@ -553,7 +572,10 @@ class OreillyClient:
                     response = self._get(file["url"])
                     response.raise_for_status()
                 except httpx.HTTPError as e:
-                    console.print(f"[yellow]Warning: failed to fetch {escape(name)}: {escape(str(e))}[/]")
+                    console.print(
+                        f"[yellow]Warning: failed to fetch {escape(name)}: "
+                        f"{escape(describe_error(e))}[/]"
+                    )
                     failed.add(file["full_path"])
                     progress.advance(task)
                     continue
@@ -601,19 +623,19 @@ class OreillyClient:
                 try:
                     response = self._get(chapter.content_url)
                     response.raise_for_status()
-                except httpx.HTTPError as e:
+                    if "json" in response.headers.get("content-type", ""):
+                        html = response.json().get("content", "")
+                    else:
+                        html = response.text
+                except (httpx.HTTPError, ValueError) as e:  # ValueError: broken JSON
                     console.print(
                         f"[yellow]Warning: failed to fetch {escape(chapter.title)}: "
-                        f"{escape(str(e))}[/]"
+                        f"{escape(describe_error(e))}[/]"
                     )
                     human_delay(2000, 4000)
                     progress.advance(task)
                     continue
 
-                if "json" in response.headers.get("content-type", ""):
-                    html = response.json().get("content", "")
-                else:
-                    html = response.text
                 chapter.html = self._clean_html(
                     html, chapter, chapter_paths, asset_paths, book_id, missing, failed
                 )
@@ -629,7 +651,10 @@ class OreillyClient:
                 response = self._get(f"{API_BASE}epubs/{_book_urn(book_id)}/files/{quote(path)}")
                 response.raise_for_status()
             except httpx.HTTPError as e:
-                console.print(f"[yellow]Warning: failed to fetch {escape(path)}: {escape(str(e))}[/]")
+                console.print(
+                    f"[yellow]Warning: failed to fetch {escape(path)}: "
+                    f"{escape(describe_error(e))}[/]"
+                )
                 continue
             media_type = response.headers.get("content-type", "application/octet-stream")
             assets.append(Asset(path=path, media_type=media_type.split(";")[0], data=response.content))
@@ -651,41 +676,46 @@ class OreillyClient:
         pointing at a missing file (<source>, <link>, SVG <image>) is removed.
         """
         available = {a.path for a in assets} | {c.filename for c in chapters if c.has_content}
+
+        def dangles(ref: str, chapter_dir: str) -> bool:
+            parts = _split_ref(ref) if _is_relative_ref(ref) else None
+            if parts is None:
+                return False
+            path = unquote(parts.path)
+            return posixpath.normpath(posixpath.join(chapter_dir, path)) not in available
+
         removed = 0
         for chapter in chapters:
-            if not chapter.html:
+            chapter_dir = posixpath.dirname(chapter.path)
+            # Parsing is slow and most chapters miss nothing: search the text first.
+            refs = {unescape(a or b) for a, b in REF_IN_TEXT.findall(chapter.html)}
+            if not any(dangles(ref, chapter_dir) for ref in refs):
                 continue
             # html.parser, unlike lxml, does not move fragment content around.
             soup = BeautifulSoup(chapter.html, "html.parser")
-            chapter_dir = posixpath.dirname(chapter.path)
-            changed = False
-            for tag in soup.find_all(True):
-                if tag.decomposed:
-                    continue
-                for attr in REF_ATTRS:
-                    ref = tag.get(attr)
-                    if not isinstance(ref, str) or not _is_relative_ref(ref):
-                        continue
-                    path = unquote(urlsplit(ref).path)
-                    target = posixpath.normpath(posixpath.join(chapter_dir, path))
-                    if target in available:
-                        continue
-                    if tag.name == "img":
-                        alt = _collapse(tag.get("alt") or "")
-                        label = "Image not available" + (f": {alt}" if alt else "")
-                        span = soup.new_tag("span", attrs={"class": "missing-image"})
-                        if tag.get("id"):
-                            span["id"] = tag["id"]
-                        span.string = f"[{label}]"
-                        tag.replace_with(span)
-                    elif tag.name in ("a", "area"):
-                        del tag[attr]
-                    else:
-                        tag.decompose()
-                    changed = True
-                    removed += 1
-                    break
-            if changed:
+            broken = [
+                (tag, attr)
+                for tag in soup.find_all(True)
+                for attr in REF_ATTRS
+                if isinstance(tag.get(attr), str) and dangles(tag[attr], chapter_dir)
+            ]
+            for tag, attr in broken:
+                if tag.decomposed or not tag.parent:
+                    continue  # gone already, with its container or for another attribute
+                removed += 1
+                if tag.name in ("a", "area"):
+                    del tag[attr]
+                elif tag.name == "img":
+                    alt = _collapse(tag.get("alt") or "")
+                    label = "Image not available" + (f": {alt}" if alt else "")
+                    span = soup.new_tag("span", attrs={"class": "missing-image"})
+                    if tag.get("id"):
+                        span["id"] = tag["id"]
+                    span.string = f"[{label}]"
+                    tag.replace_with(span)
+                else:
+                    tag.decompose()
+            if broken:
                 chapter.html = str(soup)
         if removed:
             console.print(
@@ -755,6 +785,7 @@ class OreillyClient:
         that are not among the assets are recorded in `missing`; those given by
         a relative path only if they are not in `tried`, and never if it is None.
         """
+        ref = ref.strip()  # as browsers do: " https://..." is not a relative path
         if not ref or ref.startswith(("#", "mailto:", "data:", "javascript:", "tel:")):
             return ref
         parts = _split_ref(ref)
@@ -814,7 +845,9 @@ class OreillyClient:
                 response = self._get(metadata.cover_url)
                 response.raise_for_status()
             except httpx.HTTPError as e:
-                console.print(f"[yellow]Warning: failed to fetch cover: {escape(str(e))}[/]")
+                console.print(
+                    f"[yellow]Warning: failed to fetch cover: {escape(describe_error(e))}[/]"
+                )
                 return None
             media_type = response.headers.get("content-type", "image/jpeg").split(";")[0]
             ext = {"image/png": "png", "image/gif": "gif", "image/webp": "webp"}.get(media_type, "jpg")

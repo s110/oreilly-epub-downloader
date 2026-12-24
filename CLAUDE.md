@@ -36,8 +36,11 @@ an image that 404s, an image that always 503s, an image and a chapter that
 links and footnotes, reader markup to strip, an SVG cover page, a part with only
 a heading, a TOC part without a document, a chapter listed twice, a page called
 `nav.xhtml`, two file names that differ in one symbol, a link that is not a valid
-URL, a run where the disk "fills up" (a file size limit) over an older copy, an
-unusable `-o`, and a last run with an expired cookie (401).
+URL, a page with no whitespace between its elements (a code listing, a split word),
+an inline SVG that depends on capitals (`viewBox`) and on undeclared namespaces, a
+run where the disk "fills up" (a file size limit) over an older copy, two unusable
+`-o` (under a file, in a read-only folder), and a last run with an expired cookie
+(401).
 
 **Scenario 2 (`tests/e2e/audiobook_e2e.py`).** A fictitious Spanish audiobook
 (`tests/e2e/fixtures/audiobook/`, synthetic tones made by `make_media.py`)

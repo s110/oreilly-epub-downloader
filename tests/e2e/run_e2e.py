@@ -383,7 +383,10 @@ def check_book(
 
     def metadata_description():
         got = [e.text for e in epub.dc("description")]
-        want = ["Un libro ficticio sobre árboles.\n\nCubre grafos.\n\nIncluye ñandúes."]
+        want = [
+            "Qué aprenderás\n\nDesde cero.\n\nUn libro ficticio sobre árboles.\n\n"
+            "Cubre grafos.\n\nIncluye ñandúes."
+        ]
         return got == want, f"description={got!r}"
 
     def cover():
@@ -595,8 +598,10 @@ def check_book(
         placeholder = soup.find(id="ext-placeholder")["href"]
         # A path on O'Reilly's site means nothing inside the EPUB.
         other = soup.find(id="ext-book")["href"]
+        spaced = epub.soup("text/appa.xhtml").find(id="ext-space").get("href")
         ok = (
-            web == "https://example.org/%C3%B1and%C3%BA?x=1&y=2"
+            spaced == "https://example.org/grafos"
+            and web == "https://example.org/%C3%B1and%C3%BA?x=1&y=2"
             and mail == "mailto:autores@example.org"
             and placeholder == "http://[tu-dominio]:8080/"
             and other == "https://learning.oreilly.com/library/view/otro-libro/9780000000002/ch05.html#s1"
@@ -608,6 +613,34 @@ def check_book(
         text = " ".join(epub.soup("text/appa.xhtml").find("body").get_text().split())
         ok = text.startswith("Las etiquetas <b> van en negrita.")
         return ok, f"text={text[:80]!r}"
+
+    def listing_and_words():
+        # Highlighted code and words split by markup, in a page without any
+        # whitespace between its elements.
+        soup = epub.soup("text/part01.xhtml")
+        got = [soup.find(id=i).get_text() for i in ("listado", "palabra")]
+        return got == ["print(grafo)", "Ñandúes"], f"text={got}"
+
+    def svg_drawing():
+        # Strict parser: an undeclared prefix makes a reader refuse the page.
+        svg = "{http://www.w3.org/2000/svg}"
+        page = etree.fromstring(epub.read("text/appa.xhtml"))
+        drawing = page.find(f".//{svg}svg")
+        gradient = drawing.find(f"{svg}defs/{svg}linearGradient")
+        image = drawing.find(f"{svg}image")
+        got = [
+            drawing.get("viewBox"),
+            drawing.get("preserveAspectRatio"),
+            gradient.get("gradientUnits"),
+            image.get("{http://www.w3.org/1999/xlink}href"),
+        ]
+        want = [
+            "0 0 40 20",
+            "xMidYMid meet",
+            "userSpaceOnUse",
+            "../images/fig1-1.png",
+        ]
+        return got == want, f"attributes={got}"
 
     def reader_artifacts():
         problems = []
@@ -679,6 +712,8 @@ def check_book(
         ("cross_chapter_links_and_footnotes", cross_links),
         ("external_links_untouched", external_links),
         ("loose_text_and_comments", loose_text),
+        ("listings_and_words_keep_their_spacing", listing_and_words),
+        ("inline_svg_names_and_namespaces", svg_drawing),
         ("reader_markup_removed", reader_artifacts),
         ("stylesheet_localized", css_localized),
         ("no_fake_server_url_in_epub", no_server_leak),
@@ -768,18 +803,22 @@ def main() -> int:
             f"exit={proc.returncode} error_shown={said} older_copy_kept={kept}",
         )
 
-        # An -o that cannot be written is refused before downloading anything.
+        # An -o that cannot be written is refused before downloading anything:
+        # under a file, and in a folder without write permission.
+        locked = tmp / "locked"
+        locked.mkdir(mode=0o555)
         with FakeOreilly() as server:
-            proc = run_cli(
-                server.base_url,
-                E2E / "fixtures/session-valid.json",
-                out / EXPECTED_FILENAME / "libro.epub",
-            )
+            exits = [
+                run_cli(
+                    server.base_url, E2E / "fixtures/session-valid.json", target
+                ).returncode
+                for target in (out / EXPECTED_FILENAME / "libro.epub", locked)
+            ]
             requests = sum(server.hits.values())
         checks.add(
             "unusable_output_refused_before_download",
-            proc.returncode != 0 and requests == 0,
-            f"exit={proc.returncode} requests={requests}",
+            0 not in exits and requests == 0,
+            f"exits={exits} requests={requests}",
         )
 
         # Last run: expired session.
