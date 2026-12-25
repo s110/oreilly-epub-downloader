@@ -76,6 +76,10 @@ RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 # Timeouts, refused or reset connections, and servers that hang up mid-response.
 # Proxy, URL and TLS-configuration errors are not retried.
 RETRY_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+# Files in a row that may fail like that, after their retries, before the whole
+# download stops: by then the connection dropped or O'Reilly refuses to serve
+# more, and going on would write a book with most of it missing.
+MAX_FAILED_IN_A_ROW = 3
 
 
 class AuthError(Exception):
@@ -84,6 +88,13 @@ class AuthError(Exception):
     Deliberately not an httpx.HTTPError or ValueError, which several fetches
     catch to carry on without optional data; an expired session has to stop
     the download.
+    """
+
+
+class OutageError(Exception):
+    """Several files in a row could not be downloaded: it is not about one file.
+
+    Like AuthError, not one of the errors the fetches catch to carry on.
     """
 
 
@@ -264,6 +275,7 @@ class OreillyClient:
 
     def __init__(self, session: Session):
         self.session = session
+        self._failed_in_a_row = 0
         cookie_header = session.get_cookie_header()
 
         def cookies_for_oreilly_only(request: httpx.Request) -> None:
@@ -399,6 +411,31 @@ class OreillyClient:
             console=console,
             transient=True,
         )
+
+    def _leave_out(self, name: str, error: Exception, page: bool = False) -> None:
+        """Warn that a file will be missing from the book, or stop the download
+        when it is one of MAX_FAILED_IN_A_ROW that failed for a passing reason.
+
+        A 500 only counts for a page: one image that breaks the server answers
+        that every time, and the book is still worth having without it.
+        """
+        reason = describe_error(error)
+        console.print(f"[yellow]Warning: failed to fetch {escape(name)}: {escape(reason)}[/]")
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            passing = status in RETRY_STATUSES and (page or status != 500)
+        else:
+            passing = isinstance(error, RETRY_ERRORS)
+        if not passing:
+            return
+        self._failed_in_a_row += 1
+        if self._failed_in_a_row >= MAX_FAILED_IN_A_ROW:
+            raise OutageError(
+                f"{self._failed_in_a_row} downloads in a row failed (the last one: "
+                f"{reason.rstrip('.')}). The connection dropped or O'Reilly is not serving "
+                "more for now. Nothing was written, because the book would be incomplete: "
+                "wait a while and run the command again."
+            )
 
     # -------------------------------------------------------------- metadata
 
@@ -572,13 +609,11 @@ class OreillyClient:
                     response = self._get(file["url"])
                     response.raise_for_status()
                 except httpx.HTTPError as e:
-                    console.print(
-                        f"[yellow]Warning: failed to fetch {escape(name)}: "
-                        f"{escape(describe_error(e))}[/]"
-                    )
+                    self._leave_out(name, e)
                     failed.add(file["full_path"])
                     progress.advance(task)
                     continue
+                self._failed_in_a_row = 0
 
                 media_type = file.get("media_type") or response.headers.get(
                     "content-type", "application/octet-stream"
@@ -628,13 +663,11 @@ class OreillyClient:
                     else:
                         html = response.text
                 except (httpx.HTTPError, ValueError) as e:  # ValueError: broken JSON
-                    console.print(
-                        f"[yellow]Warning: failed to fetch {escape(chapter.title)}: "
-                        f"{escape(describe_error(e))}[/]"
-                    )
+                    self._leave_out(chapter.title, e, page=True)
                     human_delay(2000, 4000)
                     progress.advance(task)
                     continue
+                self._failed_in_a_row = 0
 
                 chapter.html = self._clean_html(
                     html, chapter, chapter_paths, asset_paths, book_id, missing, failed
@@ -651,11 +684,9 @@ class OreillyClient:
                 response = self._get(f"{API_BASE}epubs/{_book_urn(book_id)}/files/{quote(path)}")
                 response.raise_for_status()
             except httpx.HTTPError as e:
-                console.print(
-                    f"[yellow]Warning: failed to fetch {escape(path)}: "
-                    f"{escape(describe_error(e))}[/]"
-                )
+                self._leave_out(path, e)
                 continue
+            self._failed_in_a_row = 0
             media_type = response.headers.get("content-type", "application/octet-stream")
             assets.append(Asset(path=path, media_type=media_type.split(";")[0], data=response.content))
             recovered += 1

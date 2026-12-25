@@ -100,6 +100,11 @@ and the EPUB never points at it: a missing image shows as the text
 and a link to a missing file keeps its text but stops being a link. The summary
 says how many documents were left out.
 
+Three files in a row that fail for one of those reasons mean that the connection
+dropped or that O'Reilly is not serving more for now: the command stops with an
+error and writes nothing, so run it again later. (An image, font or stylesheet
+that answers HTTP 500 does not count: that file is broken on the server.)
+
 The output file is only created, or replaced, once it is complete: a full disk
 or an interrupted run stops with an error and leaves an older copy as it was.
 
