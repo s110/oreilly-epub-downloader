@@ -436,6 +436,8 @@ class OreillyClient:
         if isinstance(error, httpx.HTTPStatusError):
             status = error.response.status_code
             passing = status in RETRY_STATUSES and (page or status != 500)
+            if status == 404:  # an answer about that file: the server is there
+                self._failed_in_a_row = 0
         else:
             passing = isinstance(error, RETRY_ERRORS)
         if not passing:
