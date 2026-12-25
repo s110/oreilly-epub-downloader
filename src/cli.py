@@ -1,5 +1,6 @@
 """Command-line interface for O'Reilly book downloader."""
 
+import json
 import os
 import re
 import sys
@@ -265,6 +266,14 @@ def main(
         console.print(f"\n[bold red]Error:[/] {escape(host)}: {escape(describe_error(e))}")
         if not isinstance(e, httpx.HTTPStatusError):
             console.print("Check your internet connection and run the command again.")
+        sys.exit(1)
+    except json.JSONDecodeError:
+        console.print("\n[bold red]Error:[/] the server answered with a page instead of data.")
+        console.print(
+            "It can be a login page, maintenance or the portal of a Wi-Fi network: open "
+            "learning.oreilly.com in your browser, export fresh cookies if you have to log "
+            "in, and run the command again."
+        )
         sys.exit(1)
     except KeyboardInterrupt:
         console.print("\n[yellow]Cancelled[/]")
