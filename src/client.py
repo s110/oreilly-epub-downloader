@@ -29,7 +29,7 @@ from rich.progress import (
 
 from .cookie_auth import Session
 from .epub import FOREIGN
-from .models import Asset, Book, BookMetadata, Chapter, TocEntry
+from .models import Asset, Book, BookMetadata, Chapter, TocEntry, quote_path
 
 console = Console(emoji=False)  # ":100:" in a title is text
 
@@ -237,7 +237,7 @@ def _font_faces(fonts: list[Asset], css_path: str) -> str:
         url = posixpath.relpath(font.path, posixpath.dirname(css_path) or ".")
         rules.append(
             f'@font-face{{font-family:"{family}";font-weight:{weight};'
-            f"font-style:{style};src:url({url})}}"
+            f'font-style:{style};src:url("{quote_path(url)}")}}'
         )
     return "\n" + "\n".join(rules) + "\n"
 
@@ -857,7 +857,7 @@ class OreillyClient:
                 return urljoin(PUBLIC_SITE, ref) if ref.startswith("/") else ref
             missing.add(target)
 
-        local = posixpath.relpath(target, chapter_dir or ".")
+        local = quote_path(posixpath.relpath(target, chapter_dir or "."))
         return f"{local}#{parts.fragment}" if parts.fragment else local
 
     def _pick_cover(
@@ -875,7 +875,7 @@ class OreillyClient:
             src = img and (img.get("src") or img.get("xlink:href") or img.get("href"))
             if not src:
                 continue
-            src = src.split("#")[0]
+            src = unquote(src.split("#")[0])
             target = posixpath.normpath(posixpath.join(posixpath.dirname(chapter.path), src))
             for asset in assets:
                 if asset.path == target and asset.media_type.startswith("image/"):

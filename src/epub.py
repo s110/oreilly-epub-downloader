@@ -11,7 +11,7 @@ from lxml import html as lxml_html
 from rich.console import Console
 from rich.markup import escape
 
-from .models import Book, Chapter, TocEntry, atomic_write
+from .models import Book, Chapter, TocEntry, atomic_write, quote_path
 
 console = Console(emoji=False)  # ":100:" in a title is text
 
@@ -47,7 +47,9 @@ def create_epub(book: Book, output_path: Path) -> Path:
 
     cover_page = next((c for c in book.chapters if c.path in documents and _is_cover_page(c)), None)
     if cover_page:
-        epub_book.guide.append({"type": "cover", "href": cover_page.filename, "title": "Cover"})
+        epub_book.guide.append(
+            {"type": "cover", "href": quote_path(cover_page.filename), "title": "Cover"}
+        )
     body_pages = [c for c in book.chapters if c.path in documents and c is not cover_page]
     start_page = next(
         (c for c in body_pages if "titlepage" in PurePosixPath(c.path).stem.lower()),
@@ -55,7 +57,7 @@ def create_epub(book: Book, output_path: Path) -> Path:
     )
     if start_page:
         epub_book.guide.append(
-            {"type": "text", "href": start_page.filename, "title": "Start of Text"}
+            {"type": "text", "href": quote_path(start_page.filename), "title": "Start of Text"}
         )
 
     # The book may have a "nav.xhtml" of its own; a second one with the same
@@ -66,13 +68,23 @@ def create_epub(book: Book, output_path: Path) -> Path:
     epub_book.add_item(epub.EpubNav(file_name=next(n for n in names if n not in taken)))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    # EpubWriter and not write_epub(), which swallows the errors of the write
+    # _Writer and not write_epub(), which swallows the errors of the write
     # (a full disk) and would leave a cut file as if it were good.
     with atomic_write(output_path) as out:
-        writer = epub.EpubWriter(out, epub_book, {"epub3_pages": False})
+        writer = _Writer(out, epub_book, {"epub3_pages": False})
         writer.process()
         writer.write()
     return output_path
+
+
+class _Writer(epub.EpubWriter):
+    """ebooklib writes the name of each file as its href, also one with a "#"."""
+
+    def _write_opf_manifest(self, root: etree._Element) -> str | None:
+        ncx_id = super()._write_opf_manifest(root)
+        for item in root.iterfind("manifest/item"):
+            item.set("href", quote_path(item.get("href")))
+        return ncx_id
 
 
 def _add_metadata(epub_book: epub.EpubBook, book: Book) -> None:
@@ -288,7 +300,7 @@ def _add_chapters(
         chapter_dir = posixpath.dirname(chapter.filename) or "."
         for stylesheet in stylesheets:
             document.add_link(
-                href=posixpath.relpath(stylesheet.file_name, chapter_dir),
+                href=quote_path(posixpath.relpath(stylesheet.file_name, chapter_dir)),
                 rel="stylesheet",
                 type="text/css",
             )
@@ -309,7 +321,7 @@ def _build_toc(
         document = documents.get(entry.path)
         if document is None:
             return children  # document was skipped: hoist its children
-        href = document.file_name
+        href = quote_path(document.file_name)
         if entry.fragment and entry.fragment in ids.get(entry.path, ()):
             href += f"#{entry.fragment}"
         if children:
@@ -319,7 +331,8 @@ def _build_toc(
     toc = [node for entry in entries for node in convert(entry)]
     if not toc:
         toc = [
-            epub.Link(d.file_name, d.title, uid=f"toc{next(counter)}") for d in documents.values()
+            epub.Link(quote_path(d.file_name), d.title, uid=f"toc{next(counter)}")
+            for d in documents.values()
         ]
     return toc
 

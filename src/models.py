@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
+from urllib.parse import quote
 
 # AAC frames (MP4 samples) always hold 1024 PCM samples per channel here.
 SAMPLES_PER_FRAME = 1024
@@ -21,6 +22,14 @@ def sanitize_filename(name: str) -> str:
     safe = re.sub(r"\s+", " ", safe).strip().lstrip(". ")
     # Most file systems stop at 255 bytes, which 100 Japanese characters exceed.
     return safe[:100].encode("utf-8")[:230].decode("utf-8", "ignore").rstrip()
+
+
+def quote_path(path: str) -> str:
+    """`path` as a reference to it: "C#.png" has to be written "C%23.png".
+
+    Only what a URL gives another meaning to, or does not allow, is escaped.
+    """
+    return re.sub(r'[\x00-\x20"#%:<>?\[\\\]^`{|}]', lambda m: quote(m[0]), path)
 
 
 @contextmanager
