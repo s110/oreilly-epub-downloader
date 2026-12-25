@@ -11,7 +11,7 @@ from lxml import html as lxml_html
 from rich.console import Console
 from rich.markup import escape
 
-from .models import Book, Chapter, TocEntry, atomic_write, quote_path
+from .models import COVER_PAGE_WITHIN, Book, Chapter, TocEntry, atomic_write, quote_path
 
 console = Console(emoji=False)  # ":100:" in a title is text
 
@@ -45,7 +45,8 @@ def create_epub(book: Book, output_path: Path) -> Path:
     epub_book.toc = _build_toc(book.toc, documents, book.chapters)
     epub_book.spine = list(documents.values())
 
-    cover_page = next((c for c in book.chapters if c.path in documents and _is_cover_page(c)), None)
+    first_pages = book.chapters[:COVER_PAGE_WITHIN]
+    cover_page = next((c for c in first_pages if c.path in documents and c.is_cover_page), None)
     if cover_page:
         epub_book.guide.append(
             {"type": "cover", "href": quote_path(cover_page.filename), "title": "Cover"}
@@ -335,10 +336,6 @@ def _build_toc(
             for d in documents.values()
         ]
     return toc
-
-
-def _is_cover_page(chapter: Chapter) -> bool:
-    return "cover" in PurePosixPath(chapter.path).stem.lower() or 'data-type="cover"' in chapter.html
 
 
 # Used only when the book does not ship its own stylesheet.

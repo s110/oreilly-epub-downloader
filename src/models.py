@@ -11,6 +11,8 @@ from urllib.parse import quote
 
 # AAC frames (MP4 samples) always hold 1024 PCM samples per channel here.
 SAMPLES_PER_FRAME = 1024
+# The cover page is looked for among this many documents at the start of a book.
+COVER_PAGE_WITHIN = 5
 
 
 def sanitize_filename(name: str) -> str:
@@ -103,6 +105,15 @@ class Chapter:
         return bool(
             re.search(r"<(?:img|svg|math|object|video|audio|iframe)\b", self.html)
             or re.sub(r"<!--.*?-->|<[^>]*>", "", self.html, flags=re.S).strip()
+        )
+
+    @property
+    def is_cover_page(self) -> bool:
+        """A name with "cover" in it ("cover", "bookcover1", "coverpage"), but not
+        "discovery", "recovering" or "coverage", which are ordinary chapters."""
+        name = PurePosixPath(self.path).stem.lower()
+        return 'data-type="cover"' in self.html or bool(
+            re.search(r"(?<!dis)(?<!re)(?<!un)cover(?!age|ed|ing|t)", name)
         )
 
     def __str__(self) -> str:

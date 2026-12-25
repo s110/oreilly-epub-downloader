@@ -29,7 +29,15 @@ from rich.progress import (
 
 from .cookie_auth import Session
 from .epub import FOREIGN
-from .models import Asset, Book, BookMetadata, Chapter, TocEntry, quote_path
+from .models import (
+    COVER_PAGE_WITHIN,
+    Asset,
+    Book,
+    BookMetadata,
+    Chapter,
+    TocEntry,
+    quote_path,
+)
 
 console = Console(emoji=False)  # ":100:" in a title is text
 
@@ -864,11 +872,8 @@ class OreillyClient:
         self, chapters: list[Chapter], assets: list[Asset], metadata: BookMetadata
     ) -> Asset | None:
         """The cover page's image is the full-resolution cover; the catalogue one is a thumbnail."""
-        for chapter in chapters[:5]:
-            is_cover = "cover" in PurePosixPath(chapter.path).stem.lower() or (
-                'data-type="cover"' in chapter.html
-            )
-            if not is_cover or not chapter.html:
+        for chapter in chapters[:COVER_PAGE_WITHIN]:
+            if not chapter.is_cover_page or not chapter.html:
                 continue
             # <image> inside an <svg> is how many publishers size the cover.
             img = BeautifulSoup(chapter.html, "lxml").find(["img", "image"])
