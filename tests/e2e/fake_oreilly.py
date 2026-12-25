@@ -14,7 +14,10 @@ relies on:
   and 200 afterwards;
 - `images/fig1-2.png`, `images/fig1-3.png` and `images/fig2-2.png` are not in
   the file listing and are only reachable through the per-file endpoint;
-- `text/ch01.html` is listed twice, once in each page of the chapter listing.
+- `text/ch01.html` is listed twice, once in each page of the chapter listing;
+- `images/croquis.svg`, which a chapter shows, does not exist;
+- with `rate_limited_from`, that file and every request after it answer 429 with
+  `Retry-After: 60`, longer than the client is willing to wait.
 
 The same server fakes the audiobook flow (`fixtures/audiobook/`), with
 O'Reilly's API, Kaltura (`/kaltura/`, OREILLY_DL_KALTURA_URL) and Kaltura's
@@ -70,8 +73,10 @@ def _json(data) -> tuple[int, str, bytes]:
 
 
 class FakeOreilly:
-    def __init__(self, playlist_api: bool = True) -> None:
+    def __init__(self, playlist_api: bool = True, rate_limited_from: str | None = None) -> None:
         self.playlist_api = playlist_api
+        self.rate_limited_from = rate_limited_from
+        self.rate_limited = False
         self.sessions = 0
         self.third_party_cookies: list[str] = []
         self.hits: Counter[str] = Counter()
@@ -274,6 +279,7 @@ class FakeOreilly:
                 if path.startswith("/kaltura/p/"):
                     key = "/kaltura/playManifest"
                 fake.hits[key] += 1
+                fake.rate_limited |= key == fake.rate_limited_from
                 cookie = SimpleCookie(self.headers.get("Cookie", ""))
                 token = cookie["orm-jwt"].value if "orm-jwt" in cookie else ""
                 third_party = path.startswith(("/kaltura/", "/cdn/"))
@@ -284,6 +290,8 @@ class FakeOreilly:
                         status, ctype, body = fake._kaltura(path, body_in)
                     else:
                         status, ctype, body = fake._cdn(path, parse_qs(parts.query))
+                elif fake.rate_limited:
+                    status, ctype, body = 429, "text/plain", b"slow down"
                 elif token != VALID_TOKEN:
                     status, ctype, body = (
                         401,
@@ -301,7 +309,7 @@ class FakeOreilly:
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 if status == 429:
-                    self.send_header("Retry-After", "1")
+                    self.send_header("Retry-After", "60" if fake.rate_limited else "1")
                 self.end_headers()
                 self.wfile.write(body)
 

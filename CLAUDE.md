@@ -22,7 +22,7 @@ Never read or commit `cookies.json`, and never commit real book content.
 python tests/e2e/run_e2e.py
 ```
 
-Takes about 2 min (the client's human-like delays are real). Offline: the CLI
+Takes about 3 min (the client's human-like delays are real). Offline: the CLI
 runs as a subprocess with `OREILLY_DL_BASE_URL` and `OREILLY_DL_KALTURA_URL`
 pointing at `tests/e2e/fake_oreilly.py` on 127.0.0.1 and a dead proxy for
 everything else, so it never reaches oreilly.com or kaltura.com.
@@ -37,10 +37,13 @@ links and footnotes, reader markup to strip, an SVG cover page, a part with only
 a heading, a TOC part without a document, a chapter listed twice, a page called
 `nav.xhtml`, two file names that differ in one symbol, a link that is not a valid
 URL, a page with no whitespace between its elements (a code listing, a split word),
-an inline SVG that depends on capitals (`viewBox`) and on undeclared namespaces, a
-run where the disk "fills up" (a file size limit) over an older copy, two unusable
-`-o` (under a file, in a read-only folder), and a last run with an expired cookie
-(401).
+an inline SVG that depends on capitals (`viewBox`) and on undeclared namespaces
+and has an HTML label, a page that is not XML as it comes (a formula with a
+prefix, a comment with `--`, a stray attribute), an image called `C#-1.png`, an
+`<object>` without its file, a folder that has another book with the same title, a
+run where the server starts to answer 429 halfway, a run where the disk "fills up"
+(a file size limit) over an older copy, two unusable `-o` (under a file, in a
+read-only folder), and a last run with an expired cookie (401).
 
 **Scenario 2 (`tests/e2e/audiobook_e2e.py`).** A fictitious Spanish audiobook
 (`tests/e2e/fixtures/audiobook/`, synthetic tones made by `make_media.py`)

@@ -28,6 +28,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 
 from bs4 import BeautifulSoup
 from lxml import etree
@@ -53,6 +54,8 @@ NS = {
     "ncx": "http://www.daisy.org/z3986/2005/ncx/",
     "cn": "urn:oasis:names:tc:opendocument:xmlns:container",
 }
+
+XHTML = "http://www.w3.org/1999/xhtml"
 
 SPINE = [
     "text/cover.xhtml",
@@ -113,7 +116,7 @@ class Epub:
         }
 
     def zip_path(self, rel: str) -> str:
-        return posixpath.normpath(posixpath.join(self.base, rel)) if self.base else rel
+        return posixpath.normpath(posixpath.join(self.base, unquote(rel)))
 
     def has(self, rel: str) -> bool:
         return self.zip_path(rel) in self.names
@@ -163,7 +166,7 @@ def fixture(rel: str) -> bytes:
 def run_cli(
     base_url: str,
     cookies: Path,
-    out_dir: Path,
+    out_dir: Path | str,
     target: str = BOOK_URL,
     extra: tuple[str, ...] = (),
     max_file_size: int | None = None,
@@ -199,6 +202,16 @@ def run_cli(
         timeout=300,
         preexec_fn=limit_file_size if max_file_size else None,
     )
+
+
+def as_another_book(epub_path: Path, copy: Path) -> None:
+    """Copy an EPUB with the ids of a different book in its package."""
+    with zipfile.ZipFile(epub_path) as source, zipfile.ZipFile(copy, "w") as target:
+        for entry in source.infolist():
+            data = source.read(entry)
+            if entry.filename.endswith(".opf"):
+                data = data.replace(BOOK_ID.encode(), b"9780000000002")
+            target.writestr(entry, data)
 
 
 def normalized_hash(epub_path: Path, base_url: str) -> tuple[str, int]:
@@ -628,19 +641,63 @@ def check_book(
         drawing = page.find(f".//{svg}svg")
         gradient = drawing.find(f"{svg}defs/{svg}linearGradient")
         image = drawing.find(f"{svg}image")
+        label = drawing.find(f"{svg}foreignObject").find(f"{{{XHTML}}}p")
         got = [
             drawing.get("viewBox"),
             drawing.get("preserveAspectRatio"),
             gradient.get("gradientUnits"),
             image.get("{http://www.w3.org/1999/xlink}href"),
+            label.text if label is not None else None,
         ]
         want = [
             "0 0 40 20",
             "xMidYMid meet",
             "userSpaceOnUse",
             "../images/fig1-1.png",
+            "Raíz",
         ]
         return got == want, f"attributes={got}"
+
+    def well_formed():
+        # As a strict reader opens them. ch03 has a formula whose prefix is
+        # declared in <html>, a comment with "--", an attribute called "," and
+        # a Word tag.
+        broken = {}
+        for doc in epub.content_docs:
+            try:
+                etree.fromstring(epub.read(doc))
+            except etree.XMLSyntaxError as exc:
+                broken[doc] = str(exc)
+        if broken:
+            return False, f"broken={broken}"
+        math = "{http://www.w3.org/1998/Math/MathML}"
+        formula = etree.fromstring(epub.read("text/ch03.xhtml")).find(f".//{math}math")
+        parts = [e.tag.removeprefix(math) for e in formula]
+        declared = sorted(
+            i.get("href")
+            for i in epub.manifest.values()
+            if "mathml" in (i.get("properties") or "").split()
+        )
+        ok = parts == ["mi", "mspace", "mi"] and declared == ["text/ch03.xhtml"]
+        return ok, f"formula={parts} declared_in={declared}"
+
+    def symbol_in_file_name():
+        # "C#-1.png": in a reference, "#" would end the path.
+        src, target = img("text/ch03.xhtml", "fig-3-3")
+        hrefs = [i.get("href") for i in epub.manifest.values()]
+        ok = (
+            src == "../images/C%23-1.png"
+            and target in hrefs
+            and epub.read(target) == fixture("content/images/C#-1.png")
+        )
+        lost = [h for h in hrefs if "#" in h or not epub.has(h)]
+        return ok and not lost, f"src={src} not_in_epub={lost}"
+
+    def object_alternative():
+        soup = epub.soup("text/ch03.xhtml")
+        kept = soup.find("img", alt="Croquis")
+        ok = kept is not None and soup.find("object") is None
+        return ok, f"alternative={kept} statuses={statuses.get('images/croquis.svg')}"
 
     def reader_artifacts():
         problems = []
@@ -714,6 +771,9 @@ def check_book(
         ("loose_text_and_comments", loose_text),
         ("listings_and_words_keep_their_spacing", listing_and_words),
         ("inline_svg_names_and_namespaces", svg_drawing),
+        ("pages_are_well_formed_xml", well_formed),
+        ("file_name_with_a_symbol", symbol_in_file_name),
+        ("missing_object_leaves_its_alternative", object_alternative),
         ("reader_markup_removed", reader_artifacts),
         ("stylesheet_localized", css_localized),
         ("no_fake_server_url_in_epub", no_server_leak),
@@ -731,16 +791,16 @@ def main() -> int:
         tmp = Path(tmp)
 
         # Run 1 and 2: valid session, fresh server each time (the flaky image
-        # fails once per server). Run 2 proves the output is repeatable and that
+        # fails once per server). Run 1 writes to a folder that does not exist,
+        # given with a final "/". Run 2 proves the output is repeatable and that
         # an -o file name with a dot in it is kept whole.
         for attempt in (1, 2):
             out = tmp / f"ok{attempt}"
-            out.mkdir()
             with FakeOreilly() as server:
                 proc = run_cli(
                     server.base_url,
                     E2E / "fixtures/session-valid.json",
-                    out if attempt == 1 else out / "Grafos v1.2",
+                    f"{out}/" if attempt == 1 else out / "Grafos v1.2",
                 )
                 base_url = server.base_url
                 statuses = dict(server.statuses)
@@ -784,7 +844,44 @@ def main() -> int:
                 else "normalized hashes of two runs differ",
             )
 
-        # Run 3: the disk fills up while the EPUB is written over an older copy.
+        # The folder has another book with the same title: both have to stay.
+        if hashes:
+            shelf = tmp / "shelf"
+            shelf.mkdir()
+            other = shelf / EXPECTED_FILENAME
+            as_another_book(epub_artifact, other)
+            before = other.read_bytes()
+            with FakeOreilly() as server:
+                run_cli(server.base_url, E2E / "fixtures/session-valid.json", shelf)
+            produced = sorted(p.name for p in shelf.iterdir())
+            renamed = EXPECTED_FILENAME.replace(".epub", f" ({BOOK_ID}).epub")
+            checks.add(
+                "same_title_of_another_book_not_replaced",
+                produced == sorted([renamed, EXPECTED_FILENAME])
+                and other.read_bytes() == before,
+                f"files={produced}",
+            )
+
+        # O'Reilly stops serving halfway: no book of five chapters over the old one.
+        out = tmp / "limited"
+        out.mkdir()
+        (out / EXPECTED_FILENAME).write_bytes(b"older copy")
+        with FakeOreilly(rate_limited_from="text/ch02.html") as server:
+            proc = run_cli(server.base_url, E2E / "fixtures/session-valid.json", out)
+            refused = sorted(k for k, s in server.statuses.items() if s == [429])
+        kept = {p.name: p.read_bytes() == b"older copy" for p in out.iterdir()}
+        said = "429" in proc.stdout and "Done:" not in proc.stdout
+        checks.add(
+            "rate_limit_halfway_stops_and_keeps_older_copy",
+            proc.returncode != 0
+            and said
+            and kept == {EXPECTED_FILENAME: True}
+            and refused == ["text/ch02.html", "text/ch03.html", "text/part02.html"],
+            f"exit={proc.returncode} error_shown={said} older_copy_kept={kept} "
+            f"refused={refused}",
+        )
+
+        # The disk fills up while the EPUB is written over an older copy.
         out = tmp / "full"
         out.mkdir()
         (out / EXPECTED_FILENAME).write_bytes(b"older copy")
