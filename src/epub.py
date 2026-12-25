@@ -189,6 +189,37 @@ SVG_NAMES = {name.lower(): name for name in (
 # fmt: on
 
 
+# Names XML accepts. An HTML parser also lets through '"', "," or "@click",
+# leftovers of careless markup.
+XML_NAME = re.compile(r"(?:([a-z_][\w.-]*):)?[a-z_][\w.-]*", re.ASCII | re.I)
+ROOT_PREFIXES = {
+    "epub": "http://www.idpf.org/2007/ops",
+    "xlink": "http://www.w3.org/1999/xlink",
+}
+
+
+def _make_well_formed(body: etree._Element) -> None:
+    """Change what HTML allows and XML does not: with a single case of it, a
+    reader shows an error, or the page cut there, instead of the chapter."""
+    for comment in body.iter(etree.Comment):
+        comment.text = re.sub(r"-(?=-|$)", "- ", comment.text)
+
+    def is_valid(name: str, element: etree._Element) -> bool:
+        match = XML_NAME.fullmatch(name)
+        prefix = match and match[1]
+        return bool(match) and (
+            prefix in (None, "xml", "xmlns", *ROOT_PREFIXES)
+            or any(e.get(f"xmlns:{prefix}") for e in (element, *element.iterancestors()))
+        )
+
+    for element in body.iter(etree.Element):
+        for name, value in element.items():
+            if not is_valid(name, element) or (name.startswith("xmlns:") and not value):
+                del element.attrib[name]
+        if not is_valid(element.tag, element):
+            element.tag = "span"  # as a browser shows an element it does not know
+
+
 class _Document(epub.EpubHtml):
     """A chapter, written with the whitespace it came with.
 
@@ -211,21 +242,23 @@ class _Document(epub.EpubHtml):
                 element.tag = SVG_NAMES.get(element.tag, element.tag)
                 for name in [n for n in element.attrib if n in SVG_NAMES]:
                     element.set(SVG_NAMES[name], element.attrib.pop(name))
+            # The labels of a diagram can be HTML, which has to say so in there.
+            for element in svg.iterfind(".//foreignObject/*"):
+                if "xmlns" not in element.attrib:
+                    element.set("xmlns", XHTML)
+        body = page.find("body")
+        _make_well_formed(body)
 
         root = etree.Element(
             "html",
             {"lang": self.lang, "{http://www.w3.org/XML/1998/namespace}lang": self.lang},
-            nsmap={
-                None: XHTML,
-                "epub": "http://www.idpf.org/2007/ops",
-                "xlink": "http://www.w3.org/1999/xlink",
-            },
+            nsmap={None: XHTML, **ROOT_PREFIXES},
         )
         head = etree.SubElement(root, "head")
         etree.SubElement(head, "title").text = self.title
         for link in self.links:
             etree.SubElement(head, "link", link)
-        root.append(page.find("body"))
+        root.append(body)
         return etree.tostring(
             root, encoding="utf-8", xml_declaration=True, doctype="<!DOCTYPE html>"
         )

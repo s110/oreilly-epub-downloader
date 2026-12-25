@@ -28,6 +28,7 @@ from rich.progress import (
 )
 
 from .cookie_auth import Session
+from .epub import FOREIGN
 from .models import Asset, Book, BookMetadata, Chapter, TocEntry
 
 console = Console(emoji=False)  # ":100:" in a title is text
@@ -244,6 +245,9 @@ def _font_faces(fonts: list[Asset], css_path: str) -> str:
 # Attributes that can point at another file of the book.
 REF_ATTRS = ("src", "href", "poster", "xlink:href", "data")
 REF_IN_TEXT = re.compile(rf"""\b(?:{"|".join(REF_ATTRS)})=(?:"([^"]*)"|'([^']*)')""")
+
+# Usual prefixes of formulas and drawings in XHTML ("<m:math>").
+PREFIXES = {"m": FOREIGN["math"], "mml": FOREIGN["math"], "svg": FOREIGN["svg"]}
 
 
 def _split_ref(ref: str) -> SplitResult | None:
@@ -779,8 +783,14 @@ class OreillyClient:
         for tag in root.find_all("img"):
             del tag["width"], tag["height"]
 
+        # <m:math> becomes <math>: the <html> that declares the prefix stays
+        # behind with the reader's page, and the rest looks for the plain name.
+        prefixes = PREFIXES | dict(re.findall(r"""\bxmlns:([\w-]+)=["']([^"']+)""", html))
         chapter_dir = posixpath.dirname(chapter.path)
         for tag in root.find_all(True):
+            prefix, _, name = tag.name.partition(":")
+            if name and prefixes.get(prefix) in FOREIGN.values():
+                tag.name = name
             for attr in REF_ATTRS:
                 if tag.has_attr(attr) and isinstance(tag[attr], str):
                     tag[attr] = self._localize_ref(
