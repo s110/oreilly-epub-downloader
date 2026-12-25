@@ -50,7 +50,10 @@ Example output:
 
 ![Example output](assets/example.png)
 
-Books are saved to `./downloads/` by default.
+Books are saved to `./downloads/` by default, as `<title>.epub`. The same goes for
+an `-o` that is an existing folder or ends in `/` (it is created if it does not
+exist). If the folder already has another book with that title, the new one is
+saved as `<title> (<id>).epub`.
 
 ### 3. Download audiobooks
 
@@ -59,7 +62,8 @@ Audiobook IDs end in `AU`. You can also paste the player URL
 `/library/view/<slug>/<id>/` URL. `-o` works as for books: an existing folder
 gets `<title>.m4b` (or the `<title>/` folder with `--split`) inside it, and any
 other path is the file (`.m4b` is added unless it ends in `.m4b` or `.m4a`) or,
-with `--split`, the folder.
+with `--split`, the folder. An audiobook with the same title is replaced: an
+`.m4b` does not say which book it is.
 
 ```bash
 # One .m4b with chapters, cover and tags (Apple Books, BookPlayer, VLC...)
@@ -99,6 +103,11 @@ and the EPUB never points at it: a missing image shows as the text
 `[Image not available: <alt text>]` (a `span.missing-image` you can style),
 and a link to a missing file keeps its text but stops being a link. The summary
 says how many documents were left out.
+
+Three files in a row that fail for one of those reasons mean that the connection
+dropped or that O'Reilly is not serving more for now: the command stops with an
+error and writes nothing, so run it again later. (An image, font or stylesheet
+that answers HTTP 500 does not count: that file is broken on the server.)
 
 The output file is only created, or replaced, once it is complete: a full disk
 or an interrupted run stops with an error and leaves an older copy as it was.

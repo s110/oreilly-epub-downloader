@@ -7,9 +7,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
+from urllib.parse import quote
 
 # AAC frames (MP4 samples) always hold 1024 PCM samples per channel here.
 SAMPLES_PER_FRAME = 1024
+# The cover page is looked for among this many documents at the start of a book.
+COVER_PAGE_WITHIN = 5
 
 
 def sanitize_filename(name: str) -> str:
@@ -20,7 +23,16 @@ def sanitize_filename(name: str) -> str:
     safe = re.sub(r'[<>:"/\\|?*]', "", name)
     safe = re.sub(r"\s+", " ", safe).strip().lstrip(". ")
     # Most file systems stop at 255 bytes, which 100 Japanese characters exceed.
-    return safe[:100].encode("utf-8")[:230].decode("utf-8", "ignore").rstrip()
+    # The rest is for what follows the title: " (<id>).epub.part".
+    return safe[:100].encode("utf-8")[:225].decode("utf-8", "ignore").rstrip()
+
+
+def quote_path(path: str) -> str:
+    """`path` as a reference to it: "C#.png" has to be written "C%23.png".
+
+    Only what a URL gives another meaning to, or does not allow, is escaped.
+    """
+    return re.sub(r'[\x00-\x20"#%:<>?\[\\\]^`{|}]', lambda m: quote(m[0]), path)
 
 
 @contextmanager
@@ -94,6 +106,15 @@ class Chapter:
         return bool(
             re.search(r"<(?:img|svg|math|object|video|audio|iframe)\b", self.html)
             or re.sub(r"<!--.*?-->|<[^>]*>", "", self.html, flags=re.S).strip()
+        )
+
+    @property
+    def is_cover_page(self) -> bool:
+        """A name with "cover" in it ("cover", "bookcover1", "coverpage"), but not
+        "discovery", "recovering" or "coverage", which are ordinary chapters."""
+        name = PurePosixPath(self.path).stem.lower()
+        return 'data-type="cover"' in self.html or bool(
+            re.search(r"(?<!dis)(?<!re)(?<!un)cover(?!age|ed|ing|t)", name)
         )
 
     def __str__(self) -> str:

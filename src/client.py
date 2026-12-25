@@ -28,7 +28,16 @@ from rich.progress import (
 )
 
 from .cookie_auth import Session
-from .models import Asset, Book, BookMetadata, Chapter, TocEntry
+from .epub import FOREIGN
+from .models import (
+    COVER_PAGE_WITHIN,
+    Asset,
+    Book,
+    BookMetadata,
+    Chapter,
+    TocEntry,
+    quote_path,
+)
 
 console = Console(emoji=False)  # ":100:" in a title is text
 
@@ -76,6 +85,10 @@ RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 # Timeouts, refused or reset connections, and servers that hang up mid-response.
 # Proxy, URL and TLS-configuration errors are not retried.
 RETRY_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+# Files in a row that may fail like that, after their retries, before the whole
+# download stops: by then the connection dropped or O'Reilly refuses to serve
+# more, and going on would write a book with most of it missing.
+MAX_FAILED_IN_A_ROW = 3
 
 
 class AuthError(Exception):
@@ -84,6 +97,13 @@ class AuthError(Exception):
     Deliberately not an httpx.HTTPError or ValueError, which several fetches
     catch to carry on without optional data; an expired session has to stop
     the download.
+    """
+
+
+class OutageError(Exception):
+    """Several files in a row could not be downloaded: it is not about one file.
+
+    Like AuthError, not one of the errors the fetches catch to carry on.
     """
 
 
@@ -225,7 +245,7 @@ def _font_faces(fonts: list[Asset], css_path: str) -> str:
         url = posixpath.relpath(font.path, posixpath.dirname(css_path) or ".")
         rules.append(
             f'@font-face{{font-family:"{family}";font-weight:{weight};'
-            f"font-style:{style};src:url({url})}}"
+            f'font-style:{style};src:url("{quote_path(url)}")}}'
         )
     return "\n" + "\n".join(rules) + "\n"
 
@@ -233,6 +253,9 @@ def _font_faces(fonts: list[Asset], css_path: str) -> str:
 # Attributes that can point at another file of the book.
 REF_ATTRS = ("src", "href", "poster", "xlink:href", "data")
 REF_IN_TEXT = re.compile(rf"""\b(?:{"|".join(REF_ATTRS)})=(?:"([^"]*)"|'([^']*)')""")
+
+# Usual prefixes of formulas and drawings in XHTML ("<m:math>").
+PREFIXES = {"m": FOREIGN["math"], "mml": FOREIGN["math"], "svg": FOREIGN["svg"]}
 
 
 def _split_ref(ref: str) -> SplitResult | None:
@@ -264,6 +287,7 @@ class OreillyClient:
 
     def __init__(self, session: Session):
         self.session = session
+        self._failed_in_a_row = 0
         cookie_header = session.get_cookie_header()
 
         def cookies_for_oreilly_only(request: httpx.Request) -> None:
@@ -399,6 +423,33 @@ class OreillyClient:
             console=console,
             transient=True,
         )
+
+    def _leave_out(self, name: str, error: Exception, page: bool = False) -> None:
+        """Warn that a file will be missing from the book, or stop the download
+        when it is one of MAX_FAILED_IN_A_ROW that failed for a passing reason.
+
+        A 500 only counts for a page: one image that breaks the server answers
+        that every time, and the book is still worth having without it.
+        """
+        reason = describe_error(error)
+        console.print(f"[yellow]Warning: failed to fetch {escape(name)}: {escape(reason)}[/]")
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            passing = status in RETRY_STATUSES and (page or status != 500)
+            if status == 404:  # an answer about that file: the server is there
+                self._failed_in_a_row = 0
+        else:
+            passing = isinstance(error, RETRY_ERRORS)
+        if not passing:
+            return
+        self._failed_in_a_row += 1
+        if self._failed_in_a_row >= MAX_FAILED_IN_A_ROW:
+            raise OutageError(
+                f"{self._failed_in_a_row} downloads in a row failed (the last one: "
+                f"{reason.rstrip('.')}). The connection dropped or O'Reilly is not serving "
+                "more for now. Nothing was written, because the book would be incomplete: "
+                "wait a while and run the command again."
+            )
 
     # -------------------------------------------------------------- metadata
 
@@ -572,13 +623,11 @@ class OreillyClient:
                     response = self._get(file["url"])
                     response.raise_for_status()
                 except httpx.HTTPError as e:
-                    console.print(
-                        f"[yellow]Warning: failed to fetch {escape(name)}: "
-                        f"{escape(describe_error(e))}[/]"
-                    )
+                    self._leave_out(name, e)
                     failed.add(file["full_path"])
                     progress.advance(task)
                     continue
+                self._failed_in_a_row = 0
 
                 media_type = file.get("media_type") or response.headers.get(
                     "content-type", "application/octet-stream"
@@ -628,13 +677,11 @@ class OreillyClient:
                     else:
                         html = response.text
                 except (httpx.HTTPError, ValueError) as e:  # ValueError: broken JSON
-                    console.print(
-                        f"[yellow]Warning: failed to fetch {escape(chapter.title)}: "
-                        f"{escape(describe_error(e))}[/]"
-                    )
+                    self._leave_out(chapter.title, e, page=True)
                     human_delay(2000, 4000)
                     progress.advance(task)
                     continue
+                self._failed_in_a_row = 0
 
                 chapter.html = self._clean_html(
                     html, chapter, chapter_paths, asset_paths, book_id, missing, failed
@@ -651,11 +698,9 @@ class OreillyClient:
                 response = self._get(f"{API_BASE}epubs/{_book_urn(book_id)}/files/{quote(path)}")
                 response.raise_for_status()
             except httpx.HTTPError as e:
-                console.print(
-                    f"[yellow]Warning: failed to fetch {escape(path)}: "
-                    f"{escape(describe_error(e))}[/]"
-                )
+                self._leave_out(path, e)
                 continue
+            self._failed_in_a_row = 0
             media_type = response.headers.get("content-type", "application/octet-stream")
             assets.append(Asset(path=path, media_type=media_type.split(";")[0], data=response.content))
             recovered += 1
@@ -672,8 +717,10 @@ class OreillyClient:
         broken image and epubcheck reports RSC-007. An <img> becomes a visible
         placeholder, `[Image not available: <alt text>]` in a
         `span.missing-image`, so the reader knows something is missing. A
-        link keeps its text and id and only loses its href. Any other element
-        pointing at a missing file (<source>, <link>, SVG <image>) is removed.
+        link keeps its text and id and only loses its href, a <video> loses its
+        poster, and an <object> leaves the alternative it carries inside. Any
+        other element pointing at a missing file (<source>, <link>, SVG <image>)
+        is removed.
         """
         available = {a.path for a in assets} | {c.filename for c in chapters if c.has_content}
 
@@ -703,9 +750,15 @@ class OreillyClient:
                 if tag.decomposed or not tag.parent:
                     continue  # gone already, with its container or for another attribute
                 removed += 1
-                if tag.name in ("a", "area"):
+                if tag.name == "object":
+                    for param in tag.find_all("param", recursive=False):
+                        param.decompose()  # settings of the missing file
+                    if tag.find(True) or tag.get_text(strip=True):
+                        tag.unwrap()
+                        continue
+                if tag.name in ("a", "area") or attr == "poster":
                     del tag[attr]
-                elif tag.name == "img":
+                elif tag.name in ("img", "object"):
                     alt = _collapse(tag.get("alt") or "")
                     label = "Image not available" + (f": {alt}" if alt else "")
                     span = soup.new_tag("span", attrs={"class": "missing-image"})
@@ -748,8 +801,14 @@ class OreillyClient:
         for tag in root.find_all("img"):
             del tag["width"], tag["height"]
 
+        # <m:math> becomes <math>: the <html> that declares the prefix stays
+        # behind with the reader's page, and the rest looks for the plain name.
+        prefixes = PREFIXES | dict(re.findall(r"""\bxmlns:([\w-]+)=["']([^"']+)""", html))
         chapter_dir = posixpath.dirname(chapter.path)
         for tag in root.find_all(True):
+            prefix, _, name = tag.name.partition(":")
+            if name and prefixes.get(prefix) in FOREIGN.values():
+                tag.name = name
             for attr in REF_ATTRS:
                 if tag.has_attr(attr) and isinstance(tag[attr], str):
                     tag[attr] = self._localize_ref(
@@ -816,25 +875,22 @@ class OreillyClient:
                 return urljoin(PUBLIC_SITE, ref) if ref.startswith("/") else ref
             missing.add(target)
 
-        local = posixpath.relpath(target, chapter_dir or ".")
+        local = quote_path(posixpath.relpath(target, chapter_dir or "."))
         return f"{local}#{parts.fragment}" if parts.fragment else local
 
     def _pick_cover(
         self, chapters: list[Chapter], assets: list[Asset], metadata: BookMetadata
     ) -> Asset | None:
         """The cover page's image is the full-resolution cover; the catalogue one is a thumbnail."""
-        for chapter in chapters[:5]:
-            is_cover = "cover" in PurePosixPath(chapter.path).stem.lower() or (
-                'data-type="cover"' in chapter.html
-            )
-            if not is_cover or not chapter.html:
+        for chapter in chapters[:COVER_PAGE_WITHIN]:
+            if not chapter.is_cover_page or not chapter.html:
                 continue
             # <image> inside an <svg> is how many publishers size the cover.
             img = BeautifulSoup(chapter.html, "lxml").find(["img", "image"])
             src = img and (img.get("src") or img.get("xlink:href") or img.get("href"))
             if not src:
                 continue
-            src = src.split("#")[0]
+            src = unquote(src.split("#")[0])
             target = posixpath.normpath(posixpath.join(posixpath.dirname(chapter.path), src))
             for asset in assets:
                 if asset.path == target and asset.media_type.startswith("image/"):
