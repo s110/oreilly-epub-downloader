@@ -274,7 +274,8 @@ class _Document(epub.EpubHtml):
                     element.set("xmlns", namespace)
         for svg in page.iter("svg"):
             for element in svg.iter(etree.Element):
-                element.tag = SVG_NAMES.get(element.tag, element.tag)
+                if element.tag in SVG_NAMES:
+                    element.tag = SVG_NAMES[element.tag]
                 for name in [n for n in element.attrib if n in SVG_NAMES]:
                     element.set(SVG_NAMES[name], element.attrib.pop(name))
             # The labels of a diagram can be HTML, which has to say so in there.
