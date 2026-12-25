@@ -3,6 +3,7 @@
 import itertools
 import posixpath
 import re
+import zipfile
 from pathlib import Path, PurePosixPath
 
 from ebooklib import epub
@@ -11,7 +12,15 @@ from lxml import html as lxml_html
 from rich.console import Console
 from rich.markup import escape
 
-from .models import COVER_PAGE_WITHIN, Book, Chapter, TocEntry, atomic_write, quote_path
+from .models import (
+    COVER_PAGE_WITHIN,
+    Book,
+    BookMetadata,
+    Chapter,
+    TocEntry,
+    atomic_write,
+    quote_path,
+)
 
 console = Console(emoji=False)  # ":100:" in a title is text
 
@@ -76,6 +85,19 @@ def create_epub(book: Book, output_path: Path) -> Path:
         writer.process()
         writer.write()
     return output_path
+
+
+def is_another_book(path: Path, metadata: BookMetadata) -> bool:
+    """True when `path` is an EPUB that says it is a book other than this one."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            container = etree.fromstring(zf.read("META-INF/container.xml"))
+            opf = etree.fromstring(zf.read(container.find(".//{*}rootfile").get("full-path")))
+    except Exception:  # no such file, or not an EPUB, or a damaged one
+        return False
+    found = [(e.text or "").replace("-", "") for e in opf.iterfind(".//{*}metadata/{*}identifier")]
+    own = [i.replace("-", "") for i in (metadata.id, metadata.isbn) if i]
+    return bool(found) and not any(i in text for i in own for text in found)
 
 
 class _Writer(epub.EpubWriter):

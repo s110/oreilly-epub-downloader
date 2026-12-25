@@ -50,7 +50,10 @@ Example output:
 
 ![Example output](assets/example.png)
 
-Books are saved to `./downloads/` by default.
+Books are saved to `./downloads/` by default, as `<title>.epub`. The same goes for
+an `-o` that is an existing folder or ends in `/` (it is created if it does not
+exist). If the folder already has another book with that title, the new one is
+saved as `<title> (<id>).epub`.
 
 ### 3. Download audiobooks
 
@@ -59,7 +62,8 @@ Audiobook IDs end in `AU`. You can also paste the player URL
 `/library/view/<slug>/<id>/` URL. `-o` works as for books: an existing folder
 gets `<title>.m4b` (or the `<title>/` folder with `--split`) inside it, and any
 other path is the file (`.m4b` is added unless it ends in `.m4b` or `.m4a`) or,
-with `--split`, the folder.
+with `--split`, the folder. An audiobook with the same title is replaced: an
+`.m4b` does not say which book it is.
 
 ```bash
 # One .m4b with chapters, cover and tags (Apple Books, BookPlayer, VLC...)

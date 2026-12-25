@@ -16,7 +16,7 @@ from .audio_output import FEED_NAME, write_chapters, write_m4b
 from .audiobook import AudiobookFetcher, is_audiobook_id
 from .client import AuthError, OreillyClient, describe_error
 from .cookie_auth import load_cookies
-from .epub import create_epub
+from .epub import create_epub, is_another_book
 from .models import Audiobook, Book, sanitize_filename
 
 console = Console(emoji=False)  # ":100:" in a title is text
@@ -66,25 +66,33 @@ def _with_suffix(output: Path, suffixes: tuple[str, ...]) -> Path:
     return output.with_name(output.name + suffixes[0])
 
 
-def resolve_output(output: Path | None, book: Book) -> Path:
-    """Where to write the EPUB: explicit file, a directory, or ./downloads/<title>.epub."""
-    default_name = f"{sanitize_filename(book.metadata.title) or book.metadata.id}.epub"
+def resolve_output(output: Path | None, book: Book, is_folder: bool = False) -> Path:
+    """Where to write the EPUB: explicit file, a directory, or ./downloads/<title>.epub.
+
+    `is_folder` says that `output` is a directory even if it does not exist yet.
+    In a directory, another book with the same title is not replaced: this one
+    is called <title> (<id>).epub.
+    """
     if output is None:
-        return Path("downloads") / default_name
-    if output.is_dir():
-        return output / default_name
-    return _with_suffix(output, (".epub",))
+        output = Path("downloads")
+    elif not (is_folder or output.is_dir()):
+        return _with_suffix(output, (".epub",))
+    name = sanitize_filename(book.metadata.title) or book.metadata.id
+    path = output / f"{name}.epub"
+    if is_another_book(path, book.metadata):
+        path = output / f"{name} ({book.metadata.id}).epub"
+    return path
 
 
 AUDIO_SUFFIXES = (".m4b", ".m4a")
 
 
-def check_output(output: Path | None, split: bool) -> None:
+def check_output(output: Path | None, is_folder: bool) -> None:
     """Refuse, before the download, an -o the result cannot be written to."""
     if output is None:
         folder = Path("downloads")
     else:
-        folder = output if split or output.is_dir() else output.parent
+        folder = output if is_folder or output.is_dir() else output.parent
     # os.path.exists() and not Path.exists(), which fails on a folder it cannot enter.
     existing = next(p for p in (folder, *folder.parents) if os.path.exists(p))
     if not existing.is_dir():
@@ -95,12 +103,15 @@ def check_output(output: Path | None, split: bool) -> None:
         )
 
 
-def resolve_audio_output(output: Path | None, book: Audiobook, split: bool) -> Path:
+def resolve_audio_output(
+    output: Path | None, book: Audiobook, split: bool, is_folder: bool = False
+) -> Path:
     """Where to write the audiobook, with the same rules as resolve_output.
 
     An existing directory gets <title>.m4b (or the <title>/ folder with
-    --split) inside it. Any other path is the target itself: the file, with
-    .m4b appended unless it ends in .m4b or .m4a, or with --split the folder.
+    --split) inside it, and so does a new one (`is_folder`) without --split.
+    Any other path is the target itself: the file, with .m4b appended unless
+    it ends in .m4b or .m4a, or with --split the folder.
     Default: ./downloads/<title>.m4b or ./downloads/<title>/.
     """
     name = sanitize_filename(book.metadata.title) or book.metadata.id
@@ -108,7 +119,9 @@ def resolve_audio_output(output: Path | None, book: Audiobook, split: bool) -> P
         return Path("downloads") / (name if split else f"{name}.m4b")
     if output.is_dir():
         return output / name if split else output / f"{name}.m4b"
-    return output if split else _with_suffix(output, AUDIO_SUFFIXES)
+    if split:
+        return output
+    return output / f"{name}.m4b" if is_folder else _with_suffix(output, AUDIO_SUFFIXES)
 
 
 def _duration(seconds: float) -> str:
@@ -175,8 +188,10 @@ def print_summary(book: Book, output_path: Path) -> None:
 @click.option(
     "-o",
     "--output",
-    type=click.Path(path_type=Path),
-    help="Output file or directory (defaults to ./downloads/<title>.epub or .m4b)",
+    "output_arg",
+    type=click.Path(),  # as typed: a Path would lose the final "/"
+    help="Output file or directory (defaults to ./downloads/<title>.epub or .m4b). "
+    "A path that ends in / is a directory, created if it does not exist.",
 )
 @click.option(
     "--split",
@@ -190,7 +205,7 @@ def print_summary(book: Book, output_path: Path) -> None:
     "at URL. Implies --split.",
 )
 def main(
-    book: str, cookies: Path, output: Path | None, split: bool, feed_url: str | None
+    book: str, cookies: Path, output_arg: str | None, split: bool, feed_url: str | None
 ) -> None:
     """Download O'Reilly books as EPUB and audiobooks as M4B.
 
@@ -210,7 +225,9 @@ def main(
     if (split or feed_url) and not audiobook:
         raise click.UsageError("--split and --feed-url only apply to audiobooks")
     split = split or bool(feed_url)
-    check_output(output, split)
+    output = None if output_arg is None else Path(output_arg)
+    is_folder = output_arg is not None and output_arg.endswith(("/", os.sep))
+    check_output(output, is_folder or split)
     kind = "audiobook" if audiobook else "book"
     console.print(f"[bold]Downloading {kind}:[/] {escape(book_id)}")
 
@@ -221,7 +238,7 @@ def main(
             with OreillyClient(session) as client, AudiobookFetcher(client) as fetcher:
                 audio = fetcher.get_audiobook(book_id)
             with audio.track.file:
-                output_path = resolve_audio_output(output, audio, split)
+                output_path = resolve_audio_output(output, audio, split, is_folder)
                 if split:
                     files = write_chapters(audio, output_path, feed_url)
                 else:
@@ -232,7 +249,7 @@ def main(
         with OreillyClient(session) as client:
             book_data = client.get_book(book_id)
 
-        output_path = resolve_output(output, book_data)
+        output_path = resolve_output(output, book_data, is_folder)
         create_epub(book_data, output_path)
         print_summary(book_data, output_path)
 

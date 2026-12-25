@@ -23,7 +23,8 @@ def sanitize_filename(name: str) -> str:
     safe = re.sub(r'[<>:"/\\|?*]', "", name)
     safe = re.sub(r"\s+", " ", safe).strip().lstrip(". ")
     # Most file systems stop at 255 bytes, which 100 Japanese characters exceed.
-    return safe[:100].encode("utf-8")[:230].decode("utf-8", "ignore").rstrip()
+    # The rest is for what follows the title: " (<id>).epub.part".
+    return safe[:100].encode("utf-8")[:225].decode("utf-8", "ignore").rstrip()
 
 
 def quote_path(path: str) -> str:
