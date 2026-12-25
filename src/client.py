@@ -715,8 +715,10 @@ class OreillyClient:
         broken image and epubcheck reports RSC-007. An <img> becomes a visible
         placeholder, `[Image not available: <alt text>]` in a
         `span.missing-image`, so the reader knows something is missing. A
-        link keeps its text and id and only loses its href. Any other element
-        pointing at a missing file (<source>, <link>, SVG <image>) is removed.
+        link keeps its text and id and only loses its href, a <video> loses its
+        poster, and an <object> leaves the alternative it carries inside. Any
+        other element pointing at a missing file (<source>, <link>, SVG <image>)
+        is removed.
         """
         available = {a.path for a in assets} | {c.filename for c in chapters if c.has_content}
 
@@ -746,9 +748,15 @@ class OreillyClient:
                 if tag.decomposed or not tag.parent:
                     continue  # gone already, with its container or for another attribute
                 removed += 1
-                if tag.name in ("a", "area"):
+                if tag.name == "object":
+                    for param in tag.find_all("param", recursive=False):
+                        param.decompose()  # settings of the missing file
+                    if tag.find(True) or tag.get_text(strip=True):
+                        tag.unwrap()
+                        continue
+                if tag.name in ("a", "area") or attr == "poster":
                     del tag[attr]
-                elif tag.name == "img":
+                elif tag.name in ("img", "object"):
                     alt = _collapse(tag.get("alt") or "")
                     label = "Image not available" + (f": {alt}" if alt else "")
                     span = soup.new_tag("span", attrs={"class": "missing-image"})
